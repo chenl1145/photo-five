@@ -36,7 +36,7 @@ PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 .st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
 .card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
 </style>
-<h2>photo-five · 上传底图，生成五张</h2>
+<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span></h2>
 <p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
 <p>模式：
 <label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
@@ -419,7 +419,20 @@ class FusionJob:
         the flag and are demoted when they finish (called again
         at slot finish and in _apply_gates). Zip stays allowed
         (owner seq1508: gates flag, never block download); a
-        user accept records the override explicitly."""
+        user accept records the override explicitly.
+
+        Cue seq1537: the whole read-modify-write holds
+        _commit_lock, the same lock accept() and a redraw's
+        start transition hold, so propagation cannot interleave
+        with either: it either lands before an accept (which
+        then records the override and flips back to done) or
+        after it (and sees the override, keeping done), and it
+        never writes over a slot a redraw just claimed as
+        running. Callers must not already hold _commit_lock."""
+        with self._commit_lock:
+            self._propagate_clean_base_review_locked()
+
+    def _propagate_clean_base_review_locked(self):
         if not self.meta.get("clean_base_needs_review"):
             return
         for slot in self.meta["slots"]:
@@ -1135,7 +1148,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/":
-            body = PAGE.encode()
+            try:
+                _ver = open(os.path.join(ROOT, "VERSION")).read().strip()
+            except Exception:
+                _ver = "dev"
+            body = PAGE.replace("__VERSION__", _ver).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
