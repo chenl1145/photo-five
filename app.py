@@ -37,7 +37,7 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 .st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
 .card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
 </style>
-<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span></h2>
+<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span></h2>
 <p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
 <p>模式：
 <label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
@@ -67,6 +67,8 @@ window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;setOver(false)
  if(f)upload(f);else info.textContent='没识别到图片文件，再拖一次底图进来';});
 file.onchange=()=>{const f=file.files[0];file.value='';upload(f);};
 document.addEventListener('paste',e=>{const f=[...(e.clipboardData?e.clipboardData.files:[])].find(x=>x.type.startsWith('image/'));if(f)upload(f);});
+async function chkUpd(){try{const r=await fetch('/api/update');const d=await r.json();document.getElementById('upd').textContent=d.msg||'';}catch(e){}}
+chkUpd();setInterval(chkUpd,5000);
 async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
  // Immediate visible reaction + drop the old round at once, so a
  // second base image never looks ignored and stale polls cannot
@@ -1198,6 +1200,84 @@ class FusionJob:
         return buf.getvalue()
 
 
+# --- self-update: multi-source (raw.githubusercontent is often
+# unreachable/slow from CN and the old launcher silently skipped on
+# its 3s timeout, leaving users stuck on old versions). Mirrors first,
+# raw last; status is shown on the page, never silent. ---
+UPDATE_BASES = [
+    "https://cdn.jsdelivr.net/gh/chenl1145/photo-five@main/",
+    "https://fastly.jsdelivr.net/gh/chenl1145/photo-five@main/",
+    "https://gcore.jsdelivr.net/gh/chenl1145/photo-five@main/",
+    "https://cdn.statically.io/gh/chenl1145/photo-five/main/",
+    "https://raw.githubusercontent.com/chenl1145/photo-five/main/",
+]
+UPDATE_FILES = ["app.py", "providers.py", "pipeline.py", "fusion_v3.py",
+                "shots_v4.py", "error_rules.py", "hedge.py",
+                "lockback.py", "scene_check.py", "README.md", "VERSION"]
+UPDATE_STATUS = {"state": "idle", "msg": "更新检查中…"}
+
+def _ver_tuple(v):
+    out = []
+    for x in str(v).strip().split("."):
+        try: out.append(int(x))
+        except ValueError: out.append(0)
+    return tuple(out)
+
+def _fetch(url, timeout=8):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "photo-five"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _self_update():
+    try:
+        local = open(os.path.join(ROOT, "VERSION")).read().strip()
+    except Exception:
+        local = "0"
+    remote, base_used = None, None
+    for base in UPDATE_BASES:
+        try:
+            remote = _fetch(base + "VERSION?t=" + str(int(time.time())),
+                            timeout=8).decode().strip()
+            base_used = base
+            break
+        except Exception:
+            continue
+    if not remote:
+        UPDATE_STATUS.update(state="fail",
+            msg="更新检查失败：所有更新源都连不上（当前 " + local + "）")
+        return
+    if _ver_tuple(remote) <= _ver_tuple(local):
+        UPDATE_STATUS.update(state="ok", msg="已是最新版 " + local)
+        return
+    UPDATE_STATUS.update(state="downloading",
+        msg="发现新版 " + remote + "，下载中…")
+    staged = {}
+    for name in UPDATE_FILES:
+        data = None
+        for base in [base_used] + [b for b in UPDATE_BASES if b != base_used]:
+            try:
+                data = _fetch(base + name + "?t=" + str(int(time.time())),
+                              timeout=20)
+                if data:
+                    break
+            except Exception:
+                continue
+        if not data:
+            UPDATE_STATUS.update(state="fail",
+                msg="新版 " + remote + " 下载失败（" + name +
+                    "），仍用 " + local)
+            return
+        staged[name] = data
+    for name, data in staged.items():
+        tmp = os.path.join(ROOT, name + ".upd")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(ROOT, name))
+    UPDATE_STATUS.update(state="done",
+        msg="新版 " + remote + " 已下载，关掉再双击 exe 即生效")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1224,6 +1304,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/api/update":
+            return self._json(UPDATE_STATUS)
         if path == "/api/quota":
             import datetime
             qpath = os.path.join(JOBS_DIR, "quota.json")
@@ -1379,6 +1461,7 @@ if __name__ == "__main__":
     threading.Thread(
         target=lambda: _human_seg_fraction(
             _Image.new("RGB", (64, 64))), daemon=True).start()
+    threading.Thread(target=_self_update, daemon=True).start()
     os.makedirs(JOBS_DIR, exist_ok=True)
     port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
     print(f"photo-five on http://127.0.0.1:{port} "
