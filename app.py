@@ -1234,13 +1234,16 @@ def _self_update():
         local = open(os.path.join(ROOT, "VERSION")).read().strip()
     except Exception:
         local = "0"
+    # Query every source and take the newest: CDN mirrors cache the
+    # branch and can lag behind raw, first-hit would miss updates.
     remote, base_used = None, None
     for base in UPDATE_BASES:
         try:
-            remote = _fetch(base + "VERSION?t=" + str(int(time.time())),
-                            timeout=8).decode().strip()
-            base_used = base
-            break
+            v = _fetch(base + "VERSION?t=" + str(int(time.time())),
+                       timeout=8).decode().strip()
+            if v and (remote is None or
+                      _ver_tuple(v) > _ver_tuple(remote)):
+                remote, base_used = v, base
         except Exception:
             continue
     if not remote:
