@@ -1,0 +1,635 @@
+"""Provider adapters for photo-five.
+
+Default free channel (owner 2026-12-25, ModelScope too slow, never
+default/preferred): Agnes agnes-image-2.1-flash img2img, ~20-30s/image
+concurrent. Cloudflare klein is first fallback; ModelScope
+Qwen-Image-Edit-2511 (~55s+, queued) is last-resort fallback only.
+Keys come from environment variables only, never from files in this repo.
+On Muse, if no env key is set, the registered custom.modelscope connector
+surrogate is used (no real key ever touches this process).
+"""
+import base64
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+import threading
+
+from PIL import Image, ImageDraw, ImageFilter
+
+
+class ProviderError(Exception):
+    def __init__(self, msg, status=None, retryable=False,
+                 quota_exhausted=False):
+        super().__init__(msg)
+        self.status = status
+        self.retryable = retryable
+        # distinguish daily-quota exhaustion (circuit-break the engine
+        # for the whole job) from transient rate limiting (seq962)
+        low = str(msg).lower()
+        self.quota_exhausted = quota_exhausted or any(
+            k in low for k in ("quota", "neurons", "魔粒", "insufficient",
+                               "exceeded your", "daily limit", "额度"))
+
+
+def _img_to_data_uri(img, fmt="JPEG", quality=90):
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, fmt, quality=quality)
+    mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+    return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+class ModelScopeProvider:
+    """Free instruction-edit channel. No mask parameter: mask discipline is
+    enforced locally by hard paste-back outside the slot mask."""
+    name = "modelscope"
+    label = "ModelScope Qwen-Image-Edit-2511（免费，已直连实测）"
+    stagger_s = 1.6  # connector doc: ~3 same-second starts trip burst limit
+
+    def __init__(self, model=None, timeout=180):
+        self.model = model or os.environ.get(
+            "PHOTO_FIVE_MS_MODEL", "Qwen/Qwen-Image-Edit-2511")
+        self.timeout = timeout
+        self.base = "https://api-inference.modelscope.cn/v1"
+        self.host = "api-inference.modelscope.cn"
+        self.env_key = os.environ.get("MODELSCOPE_API_KEY", "")
+
+    def available(self):
+        return True  # env key or registered connector surrogate
+
+    def _open(self, req, timeout):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a):
+                raise ProviderError("redirect refused")
+        opener = urllib.request.build_opener(NoRedirect())
+        if self.env_key:
+            req.add_header("Authorization", "Bearer " + self.env_key)
+        else:
+            # Muse registered-connector surrogate path (no real key here).
+            import sys
+            sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+            from dynamic_credentials import add_surrogate_to_request
+            add_surrogate_to_request(req, "custom.modelscope",
+                                     allowed_hosts=[self.host])
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:500]
+            raise ProviderError(f"ModelScope HTTP {e.code}: {body}",
+                                status=e.code,
+                                retryable=e.code in (429, 500, 502, 503, 504))
+        except Exception as e:
+            raise ProviderError(f"ModelScope network: {e}", retryable=True)
+
+    def edit(self, base_img, prompt, seed=None):
+        """base_img: PIL Image (work size). Returns PIL Image."""
+        w, h = base_img.size
+        body = json.dumps({
+            "model": self.model,
+            "prompt": prompt,
+            "image_url": _img_to_data_uri(base_img),
+            "size": f"{w}x{h}",
+        }).encode()
+        req = urllib.request.Request(
+            self.base + "/images/generations", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-ModelScope-Async-Mode": "true"})
+        _, raw = self._open(req, 60)
+        resp = json.loads(raw.decode("utf-8", "replace"))
+        task_id = resp.get("task_id")
+        if not task_id:
+            raise ProviderError(f"ModelScope no task_id: {str(resp)[:300]}")
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            time.sleep(4)
+            req2 = urllib.request.Request(
+                self.base + f"/tasks/{task_id}",
+                headers={"X-ModelScope-Task-Type": "image_generation"})
+            _, raw2 = self._open(req2, 30)
+            r2 = json.loads(raw2.decode("utf-8", "replace"))
+            status = r2.get("task_status")
+            if status == "SUCCEED":
+                urls = r2.get("output_images") or []
+                if not urls:
+                    raise ProviderError("ModelScope SUCCEED but no image")
+                with urllib.request.urlopen(urls[0], timeout=60) as rr:
+                    data = rr.read(32 * 1024 * 1024)
+                return Image.open(io.BytesIO(data)).convert("RGB")
+            if status == "FAILED":
+                raise ProviderError(f"ModelScope task FAILED: {str(r2)[:300]}")
+        raise ProviderError("ModelScope poll timeout", retryable=True)
+
+
+class MockProvider:
+    """Offline synthetic provider: draws a simple silhouette/object inside the
+    slot bbox. For pipeline self-test and UI demo ONLY — output is labelled
+    mock, never presented as AI generation."""
+    name = "mock"
+    label = "Mock 合成（离线自测，非 AI 生成）"
+    stagger_s = 0
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        img = base_img.convert("RGB").copy()
+        if slot is None:
+            return img
+        W, H = img.size
+        x, y, w, h = slot["bbox_px"]
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        tone = (38, 40, 46, 235)
+        if slot["subject_type"] == "person":
+            cx = x + w // 2
+            head_r = max(4, int(w * 0.16))
+            d.ellipse([cx - head_r, y, cx + head_r, y + 2 * head_r], fill=tone)
+            d.rounded_rectangle([x + int(w * 0.18), y + 2 * head_r,
+                                 x + int(w * 0.82), y + h],
+                                radius=max(3, w // 6), fill=tone)
+        else:
+            d.rounded_rectangle([x, y + int(h * 0.25), x + w, y + h],
+                                radius=max(3, w // 8), fill=(52, 48, 44, 235))
+            d.rectangle([x + int(w * 0.35), y, x + int(w * 0.65),
+                         y + int(h * 0.3)], fill=(52, 48, 44, 235))
+        # Texture inside the silhouette: a flat fill has gradient
+        # mean ~1-2.5 and trips pipeline's subject_too_soft gate
+        # (threshold 5.5, calibrated on real frames at 11-16) on
+        # every mock slot -- the fixture must look like a sharp
+        # subject, not weaken the gate. Deterministic stripes +
+        # grain clipped to the drawn alpha.
+        import numpy as _np
+        arr = _np.asarray(layer).astype(int)
+        yy, xx = _np.mgrid[0:H, 0:W]
+        tex = (((xx // 6 + yy // 6) % 2) * 46 - 23
+               + _np.random.default_rng(seed or 0).integers(
+                   -14, 15, (H, W)))
+        m = arr[:, :, 3] > 0
+        for ch in range(3):
+            arr[:, :, ch] = _np.where(
+                m, _np.clip(arr[:, :, ch] + tex, 0, 255),
+                arr[:, :, ch])
+        layer = Image.fromarray(arr.astype("uint8"), "RGBA")
+        if slot.get("pose_or_state") == "blurred_passing":
+            layer = layer.filter(ImageFilter.GaussianBlur(3))
+        img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"),
+                  (0, 0))
+        return img
+
+
+class CloudflareProvider:
+    """Cloudflare Workers AI FLUX.2 klein 4B (free tier, owner-approved
+    2026-12-25). Official shape (developers.cloudflare.com changelog
+    2026-01-15): multipart form, reference image field MUST be named
+    input_image_0 and be smaller than 512x512; width/height set output.
+    Free allocation 10,000 neurons/day resets 00:00 UTC. Planning
+    figure (Pickle seq967 correction, 2026-12-25): output billed per MP
+    with a 1MP minimum (~104.20 neurons) + input ~5.6 -> ~110/edit,
+    ~91/day (~18 groups of 5). Do NOT plan on the old <=512px-tile
+    estimate (~318/day); verify actual deduction on the dashboard
+    after the first real run. Free plan hard-stops past allocation
+    (no auto-charge
+    without Workers Paid). Token from env or photo-five/.env (0600)."""
+    name = "cloudflare"
+    label = "Cloudflare Workers AI FLUX.2 klein 4B（免费档，2026-12-25 实测五张 9.1s）"
+    stagger_s = 0.5
+
+    def __init__(self, model=None, timeout=120):
+        self.model = model or os.environ.get(
+            "PHOTO_FIVE_CF_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
+        self.timeout = timeout
+        self.account = os.environ.get("CF_ACCOUNT_ID", "")
+        self.token = os.environ.get("CF_API_TOKEN", "")
+        if not (self.account and self.token):
+            envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                ".env")
+            try:
+                for line in open(envp):
+                    line = line.strip()
+                    if line.startswith("CF_ACCOUNT_ID=") and not self.account:
+                        self.account = line.split("=", 1)[1].strip().strip('"\'')
+                    elif line.startswith("CF_API_TOKEN=") and not self.token:
+                        self.token = line.split("=", 1)[1].strip().strip('"\'')
+            except OSError:
+                pass
+
+    def available(self):
+        return bool(self.account and self.token)
+
+    def detect_persons(self, img, min_score=0.55):
+        """Person boxes via Workers AI DETR (@cf/facebook/detr-resnet-50),
+        same free account/token as the edit channel. Real-tested
+        2026-12-25: detects the tiny platform crowd in the museum base
+        (full frame + mid-band tile) that HOG/OpenCV could not, which is
+        what unblocked mandatory original-people removal. Returns
+        [(x0, y0, x1, y1, score), ...] in img coordinates; raw DETR has
+        no NMS, so near-duplicate boxes are expected (caller merges)."""
+        if not self.available():
+            raise ProviderError("cloudflare detector unavailable: no token")
+        W, H = img.size
+        tiles = [(0, 0, W, H), (0, int(H * 0.30), W, int(H * 0.80))]
+        boxes = []
+        for (x0, y0, x1, y1) in tiles:
+            crop = img.crop((x0, y0, x1, y1)).convert("RGB")
+            scale = min(1.0, 1024 / max(crop.size))
+            if scale < 1.0:
+                crop = crop.resize((max(16, int(crop.width * scale)),
+                                    max(16, int(crop.height * scale))),
+                                   Image.LANCZOS)
+            buf = io.BytesIO()
+            crop.save(buf, "JPEG", quality=90)
+            body = json.dumps({"image": list(buf.getvalue())}).encode()
+            req = urllib.request.Request(
+                f"https://api.cloudflare.com/client/v4/accounts/"
+                f"{self.account}/ai/run/@cf/facebook/detr-resnet-50",
+                data=body, method="POST",
+                headers={"Authorization": "Bearer " + self.token,
+                         "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    j = json.loads(r.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                raise ProviderError(
+                    f"Cloudflare DETR HTTP {e.code}: "
+                    f"{e.read().decode('utf-8', 'replace')[:300]}",
+                    status=e.code, retryable=e.code in (429, 500, 502, 503))
+            except Exception as e:
+                raise ProviderError(f"Cloudflare DETR network: {e}",
+                                    retryable=True)
+            for det in j.get("result") or []:
+                if det.get("label") != "person":
+                    continue
+                score = float(det.get("score") or 0)
+                if score < min_score:
+                    continue
+                b = det.get("box") or {}
+                boxes.append((
+                    int(x0 + b.get("xmin", 0) / scale),
+                    int(y0 + b.get("ymin", 0) / scale),
+                    int(x0 + b.get("xmax", 0) / scale),
+                    int(y0 + b.get("ymax", 0) / scale),
+                    round(score, 3)))
+        return boxes
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        if not self.available():
+            raise ProviderError(
+                "cloudflare 未启用：无 CF_ACCOUNT_ID/CF_API_TOKEN"
+                "（账号/令牌待主人浏览器注册后填入 .env）")
+        import uuid
+        img = base_img.convert("RGB")
+        # input must be <512x512; output keeps aspect, long edge <=1024
+        # (crop paste-back in pipeline rescales to crop size anyway).
+        ow, oh = img.size
+        scale = min(1.0, 511 / max(ow, oh))
+        if scale < 1.0:
+            img = img.resize((max(16, int(ow * scale)),
+                              max(16, int(oh * scale))), Image.LANCZOS)
+        oscale = min(1.0, 1024 / max(ow, oh))  # no upscale: saves neurons
+        out_w = max(256, min(1024, int(ow * oscale) // 16 * 16))
+        out_h = max(256, min(1024, int(oh * oscale) // 16 * 16))
+        boundary = uuid.uuid4().hex
+        buf = io.BytesIO(); img.save(buf, "JPEG", quality=92)
+        parts = []
+        for name, val in [("prompt", prompt), ("width", str(out_w)),
+                          ("height", str(out_h))]:
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f'name="{name}"\r\n\r\n{val}\r\n'.encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="input_image_0"; filename="crop.jpg"\r\n'
+                     f"Content-Type: image/jpeg\r\n\r\n".encode()
+                     + buf.getvalue() + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        url = (f"https://api.cloudflare.com/client/v4/accounts/"
+               f"{self.account}/ai/run/{self.model}")
+        req = urllib.request.Request(
+            url, data=b"".join(parts), method="POST",
+            headers={"Authorization": "Bearer " + self.token,
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = r.read()
+                ctype = r.headers.get_content_type()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:400]
+            raise ProviderError(f"Cloudflare HTTP {e.code}: {body}",
+                                status=e.code,
+                                retryable=e.code in (429, 500, 502, 503))
+        except Exception as e:
+            raise ProviderError(f"Cloudflare network: {e}", retryable=True)
+        # FLUX models return JSON {result:{image: base64}}; some return bytes.
+        if ctype == "application/json" or data[:1] == b"{":
+            try:
+                j = json.loads(data.decode("utf-8", "replace"))
+                b64 = (j.get("result") or {}).get("image") or j.get("image")
+                if b64:
+                    return Image.open(io.BytesIO(
+                        base64.b64decode(b64))).convert("RGB")
+                raise ProviderError(f"Cloudflare JSON no image: {str(j)[:300]}")
+            except ProviderError:
+                raise
+            except Exception as e:
+                raise ProviderError(f"Cloudflare bad JSON: {e}")
+        try:
+            return Image.open(io.BytesIO(data)).convert("RGB")
+        except Exception:
+            raise ProviderError(f"Cloudflare non-image response: {data[:200]!r}")
+
+
+
+class SiliconFlowProvider:
+    """SiliconFlow Kolors img2img. Free per pricing page, BUT account needs
+    real-name verification (owner decision, not done). Env-gated key;
+    model whitelist hard-coded to the free Kolors model so a paid model
+    can never be selected and charged."""
+    name = "siliconflow"
+    label = "硅基流动 Kolors（免费图生图，未实测：待主人拍板实名）"
+    stagger_s = 1.0
+    ALLOWED_MODELS = {"Kwai-Kolors/Kolors"}
+
+    def __init__(self, timeout=180):
+        self.timeout = timeout
+        self.key = os.environ.get("SILICONFLOW_API_KEY", "")
+        self.model = "Kwai-Kolors/Kolors"
+        assert self.model in self.ALLOWED_MODELS
+
+    def available(self):
+        return bool(self.key)
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        if not self.available():
+            raise ProviderError("siliconflow 未启用：无 SILICONFLOW_API_KEY"
+                                "（注册+实名需主人拍板）")
+        body = json.dumps({"model": self.model, "prompt": prompt,
+                           "images": [_img_to_data_uri(base_img)]}).encode()
+        req = urllib.request.Request(
+            "https://api.siliconflow.cn/v1/images/generations", data=body,
+            method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + key})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                resp = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise ProviderError(f"SiliconFlow HTTP {e.code}: "
+                                f"{e.read().decode('utf-8','replace')[:300]}",
+                                status=e.code,
+                                retryable=e.code in (429, 500, 502, 503))
+        url = (resp.get("images") or [{}])[0].get("url")
+        if not url:
+            raise ProviderError(f"SiliconFlow no image: {str(resp)[:300]}")
+        with urllib.request.urlopen(url, timeout=60) as rr:
+            return Image.open(io.BytesIO(rr.read())).convert("RGB")
+
+
+class AIHordeProvider:
+    """AI Horde anonymous img2img. Direct-tested 2026-12-25: queue >240s
+    (finished within ~10min), SD1.5 quality below phone-photo bar.
+    Slow fallback only, opt-in via PHOTO_FIVE_ALLOW_HORDE=1."""
+    name = "aihorde"
+    label = "AI Horde 匿名图生图（免费慢速兜底，排队约10分钟）"
+    stagger_s = 0
+
+    def __init__(self, timeout=900):
+        self.timeout = timeout
+        self.key = os.environ.get("AIHORDE_API_KEY", "0000000000")
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        img = base_img.copy()
+        img.thumbnail((576, 576))
+        w = max(64, img.size[0] // 64 * 64); h = max(64, img.size[1] // 64 * 64)
+        img = img.resize((w, h))
+        buf = io.BytesIO(); img.save(buf, "WEBP", quality=85)
+        body = json.dumps({
+            "prompt": prompt,
+            "params": {"width": w, "height": h, "steps": 25,
+                       "denoising_strength": 0.55, "n": 1},
+            "source_image": base64.b64encode(buf.getvalue()).decode(),
+            "source_processing": "img2img", "nsfw": False,
+            "censor_nsfw": True}).encode()
+        hdr = {"Content-Type": "application/json", "apikey": self.key,
+               "Client-Agent": "photo-five:1.0"}
+        req = urllib.request.Request(
+            "https://aihorde.net/api/v2/generate/async", data=body,
+            method="POST", headers=hdr)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                jid = json.loads(r.read()).get("id")
+        except urllib.error.HTTPError as e:
+            raise ProviderError(f"AIHorde HTTP {e.code}", status=e.code,
+                                retryable=e.code in (429, 500, 502, 503))
+        if not jid:
+            raise ProviderError("AIHorde no job id")
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            time.sleep(15)
+            req = urllib.request.Request(
+                f"https://aihorde.net/api/v2/generate/check/{jid}",
+                headers=hdr)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                chk = json.loads(r.read())
+            if chk.get("faulted"):
+                raise ProviderError("AIHorde job faulted", retryable=True)
+            if chk.get("done"):
+                req = urllib.request.Request(
+                    f"https://aihorde.net/api/v2/generate/status/{jid}",
+                    headers=hdr)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    st = json.loads(r.read())
+                gens = st.get("generations") or []
+                if not gens:
+                    raise ProviderError("AIHorde done but no generation")
+                data = gens[0]["img"]
+                if data.startswith("http"):
+                    with urllib.request.urlopen(data, timeout=60) as rr:
+                        raw = rr.read()
+                else:
+                    raw = base64.b64decode(data)
+                return Image.open(io.BytesIO(raw)).convert("RGB")
+        raise ProviderError("AIHorde queue timeout", retryable=True)
+
+
+class OVHProvider:
+    """OVHcloud AI Endpoints anonymous SDXL txt2img. Direct-tested
+    2026-12-25: 11.9s, 2 req/min/IP, no img2img (edits 404) so it CANNOT
+    preserve the base photo — not in the default pool; scene-only fallback."""
+    name = "ovh"
+    label = "OVH SDXL 文生图（免费匿名，保不了底图构图）"
+    stagger_s = 31  # anonymous 2/min/IP
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        body = json.dumps({"model": "stable-diffusion-xl-base-v10",
+                           "prompt": prompt, "size": "1024x1024"}).encode()
+        req = urllib.request.Request(
+            "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/images/generations",
+            data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                resp = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise ProviderError(f"OVH HTTP {e.code}", status=e.code,
+                                retryable=e.code in (429, 500, 502, 503))
+        item = (resp.get("data") or [{}])[0]
+        if item.get("b64_json"):
+            raw = base64.b64decode(item["b64_json"])
+        elif item.get("url"):
+            with urllib.request.urlopen(item["url"], timeout=60) as rr:
+                raw = rr.read()
+        else:
+            raise ProviderError(f"OVH no image: {str(resp)[:200]}")
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+
+class AgnesProvider:
+    """Agnes AI agnes-image-2.1-flash img2img (Sapiens AI). Official
+    pricing page / docs (checked 2026-12-25): image model $0, no card,
+    ~30 RPM free tier. Same endpoint for txt2img and img2img:
+    POST /v1/images/generations, input images in extra_body.image
+    (URL or data URI), size tier 1K/2K/3K/4K + ratio. Key from env
+    AGNES_API_KEY or photo-five/.env (0600). Measured 2026-12-25:
+    30.3s/img, 2624x1472, no watermark, weather+person natural,
+    Chinese sign strokes deformed -> pair with lockback.py."""
+    name = "agnes"
+    label = "Agnes Image 2.1 Flash（免费图生图，30.3s/张实测）"
+    stagger_s = 2.0  # free tier ~30 RPM
+
+    # Multi-key pool (2026-12-25): AGNES_API_KEYS=k1,k2,... or
+    # AGNES_API_KEY + AGNES_API_KEY_2..9 (env or .env). Five slots
+    # spread across keys, per-key concurrency capped (default 2,
+    # AGNES_PER_KEY_CONCURRENCY), 429 rotates to the next key.
+    _sems = {}
+    _sems_lock = threading.Lock()
+
+    @classmethod
+    def _sem(cls, key):
+        with cls._sems_lock:
+            if key not in cls._sems:
+                cap = max(1, int(os.environ.get(
+                    "AGNES_PER_KEY_CONCURRENCY", "2")))
+                cls._sems[key] = threading.Semaphore(cap)
+            return cls._sems[key]
+
+    def __init__(self, timeout=300):
+        self.timeout = timeout
+        self.model = "agnes-image-2.1-flash"
+        env = dict(os.environ)
+        envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            ".env")
+        try:
+            for line in open(envp):
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    env.setdefault(k.strip(), v.strip().strip('"\''))
+        except OSError:
+            pass
+        keys = [k.strip() for k in env.get(
+            "AGNES_API_KEYS", "").split(",") if k.strip()]
+        if env.get("AGNES_API_KEY"):
+            keys.append(env["AGNES_API_KEY"])
+        for i in range(2, 10):
+            if env.get(f"AGNES_API_KEY_{i}"):
+                keys.append(env[f"AGNES_API_KEY_{i}"])
+        self.keys = list(dict.fromkeys(keys))
+        self.key = self.keys[0] if self.keys else ""
+        self.bases = ["https://apihub.agnes-ai.com/v1",
+                      "https://apihub.agnes-ai.cn/v1"]
+
+    def available(self):
+        return bool(self.key)
+
+    def edit(self, base_img, prompt, seed=None, slot=None):
+        if not self.available():
+            raise ProviderError("agnes 未启用：无 AGNES_API_KEY")
+        n = len(self.keys)
+        start = (slot or 0) % n
+        last = None
+        for off in range(n):
+            key = self.keys[(start + off) % n]
+            sem = self._sem(key)
+            sem.acquire()
+            try:
+                return self._edit_key(key, base_img, prompt)
+            except ProviderError as e:
+                last = e
+                if e.status != 429:
+                    raise
+                # 429: rotate to next key in pool
+            finally:
+                sem.release()
+        raise last or ProviderError("Agnes all keys 429", status=429)
+
+    def _edit_key(self, key, base_img, prompt):
+        w, h = base_img.size
+        ratios = [(1, 1), (4, 3), (3, 4), (16, 9), (9, 16), (3, 2),
+                  (2, 3), (21, 9)]
+        ratio = min(ratios, key=lambda r: abs(w / h - r[0] / r[1]))
+        body = json.dumps({
+            "model": self.model, "prompt": prompt,
+            "size": "2K", "ratio": f"{ratio[0]}:{ratio[1]}",
+            "extra_body": {"image": [_img_to_data_uri(base_img)]},
+        }).encode()
+        last = None
+        for base in self.bases:
+            req = urllib.request.Request(
+                base + "/images/generations", data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + key})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    resp = json.loads(r.read().decode("utf-8", "replace"))
+                break
+            except urllib.error.HTTPError as e:
+                msg = e.read().decode("utf-8", "replace")[:400]
+                last = ProviderError(f"Agnes HTTP {e.code}: {msg}",
+                                     status=e.code,
+                                     retryable=e.code in (429, 500, 502,
+                                                          503, 504))
+                if e.code in (400, 401, 403):
+                    raise last
+            except Exception as e:
+                last = ProviderError(f"Agnes network: {e}", retryable=True)
+        else:
+            raise last or ProviderError("Agnes unreachable")
+        item = (resp.get("data") or [{}])[0]
+        if item.get("b64_json"):
+            raw = base64.b64decode(item["b64_json"])
+        elif item.get("url"):
+            with urllib.request.urlopen(item["url"], timeout=120) as rr:
+                raw = rr.read(32 * 1024 * 1024)
+        else:
+            raise ProviderError(f"Agnes no image: {str(resp)[:300]}")
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+
+def get_provider(name=None):
+    if not name:
+        name = os.environ.get("PHOTO_FIVE_PROVIDER", "")
+    if not name:
+        # Default Agnes (owner 2026-12-25: ModelScope too slow, never
+        # default/preferred). No Agnes key -> Cloudflare; ModelScope
+        # only when neither is available (last resort, not a default
+        # choice -- explicit PHOTO_FIVE_PROVIDER still overrides).
+        if AgnesProvider().available():
+            name = "agnes"
+        elif CloudflareProvider().available():
+            name = "cloudflare"
+        else:
+            name = "modelscope"
+    name = name.lower()
+    if name == "modelscope":
+        return ModelScopeProvider()
+    if name == "mock":
+        return MockProvider()
+    if name == "cloudflare":
+        return CloudflareProvider()
+    if name == "siliconflow":
+        return SiliconFlowProvider()
+    if name == "aihorde":
+        return AIHordeProvider()
+    if name == "ovh":
+        return OVHProvider()
+    if name == "agnes":
+        return AgnesProvider()
+    raise ProviderError(f"unknown provider: {name}")

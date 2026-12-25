@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""photo-five local web service. Stdlib only (no Flask needed).
+
+Start:  .venv/bin/python app.py   # http://127.0.0.1:8765 (venv has cv2; system python3 does NOT -- seq1457 P0. Plain `python3 app.py` auto-re-execs into .venv when cv2 is missing there.)
+Env:    PHOTO_FIVE_PROVIDER=agnes|cloudflare|modelscope|mock (default Agnes; ModelScope last-resort fallback only, never default -- owner 2026-12-25 too slow; free only)
+        Auto gates are ALWAYS ON (owner seq1508): they only flag
+        needs_review, never block zip download; there is no switch.
+        MODELSCOPE_API_KEY=...    (optional on Muse: connector surrogate)
+        PHOTO_FIVE_PORT=8765
+"""
+import copy
+import json
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+from pipeline import Job
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+JOBS_DIR = os.path.join(ROOT, "jobs")
+JOBS = {}
+
+PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
+<title>photo-five · 底图生成五张</title>
+<style>body{font-family:system-ui;margin:24px;background:#111;color:#eee}
+#drop{border:2px dashed #666;border-radius:12px;padding:36px;text-align:center;cursor:pointer}
+#drop.over{border-color:#4da3ff;background:#1a2433}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;margin-top:18px}
+.card{background:#1c1c1c;border-radius:10px;padding:10px;min-height:180px}
+.card img{width:100%;border-radius:6px}
+.st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
+.card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
+</style>
+<h2>photo-five · 上传底图，生成五张</h2>
+<p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
+<p>模式：
+<label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
+<label><input type=radio name=mode value=multi> 多机位（换左右/远近/天气，底图只作地点参考）</label></p>
+<p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
+<p id=modeTip></p><p id=cleanWarn style="color:#fc9"></p>
+<div id=drop>拖图到这里，或点击选择底图<input type=file id=file accept="image/*" hidden></div>
+<p><button id=zip disabled>打包下载五张 (zip)</button> <span class=st id=info></span></p>
+<div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
+<script>
+let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const drop=document.getElementById('drop'),file=document.getElementById('file');
+drop.onclick=()=>file.click();
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload(e.dataTransfer.files[0])};
+file.onchange=()=>upload(file.files[0]);
+async function upload(f){if(!f)return;lastFile=f;
+ document.getElementById('info').textContent='上传中…';
+ const mode=document.querySelector('input[name=mode]:checked').value;
+ const r=await fetch('/api/jobs?mode='+mode,{method:'POST',body:await f.arrayBuffer(),
+   headers:{'Content-Type':f.type||'application/octet-stream'}});
+ const j=await r.json(); jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 模式:'+(mode==='locked'?'锁构图':'多机位'); document.getElementById('info').textContent=baseInfo; document.getElementById('modeTip').textContent='';
+ render(j); clearInterval(timer); timer=setInterval(poll,2000);}
+async function poll(){const r=await fetch('/api/jobs/'+jobId);const j=await r.json();render(j);
+ if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review'].includes(s.status))){clearInterval(timer);
+  document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}}
+function render(j){lastJob=j;document.getElementById('zip').disabled=!j.slots.some(s=>['done','needs_review'].includes(s.status));document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
+ j.slots.forEach(s=>{const c=document.createElement('div');c.className='card';
+  c.innerHTML='<div class=st>#'+s.slot_id+' '+s.depth_layer+' · '+s.subject_type+'/'+s.pose_or_state+' · '+s.status+
+   (s.status==='running'&&s.started_at_ms?' · <span class=live data-t='+s.started_at_ms+'>'+((Date.now()-s.started_at_ms)/1000).toFixed(1)+'s</span> · '+esc(s.stage||'生成中'):(s.elapsed_ms?' · '+(s.elapsed_ms/1000).toFixed(1)+'s':''))+(s.variant_label?' · 变体:'+esc(s.variant_label):'')+
+   (s.face_gate?' · 正脸闸:'+s.face_gate:'')+
+   (s.outside_max_diff!==undefined?' · mask外diff:'+s.outside_max_diff:'')+'</div>'+
+   (['done','needs_review'].includes(s.status)?'<img title="点击放大" onclick="openLb('+s.slot_id+')" src="/api/jobs/'+jobId+'/slots/'+s.slot_id+'.jpg?t='+Date.now()+'">':'')+
+   (s.gate_fails&&s.gate_fails.length?'<div class=st>闸:'+esc(s.gate_fails.join(','))+'</div>':'')+
+  (s.manual_checklist?'<div class=st>人工核对(' + esc(s.manual_checklist_status||'pending') + '):'+esc(s.manual_checklist.join('/'))+'</div>':'')+
+   (s.thumbnail_flag?'<div class=st>'+esc(s.thumbnail_flag)+'</div>':'')+
+   (s.fail_reason?'<div class=st>'+esc(s.fail_reason)+'</div>':'')+
+   '<br><button onclick="redraw('+s.slot_id+')">单张重抽</button>'+
+   (s.status==='needs_review'?' <button onclick="acceptSlot('+s.slot_id+')">接受此图</button>':'');
+  g.appendChild(c);});}
+document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{const m=document.querySelector('input[name=mode]:checked').value;const t=document.getElementById('modeTip');if(jobId&&lastFile&&m!==jobMode){t.innerHTML='已切换到'+(m==='locked'?'锁构图':'多机位')+'，当前五张仍是旧模式结果。<button onclick="upload(lastFile)">按新模式重跑整组</button>';}else t.textContent='';});
+function lbSlots(){return lastJob?lastJob.slots.filter(s=>['done','needs_review'].includes(s.status)).map(s=>s.slot_id):[]}
+function openLb(n){const a=lbSlots();lbIdx=Math.max(0,a.indexOf(n));showLb();}
+function showLb(){const a=lbSlots();if(!a.length)return;const n=a[lbIdx];document.getElementById('lbImg').src='/api/jobs/'+jobId+'/slots/'+n+'.jpg?t='+Date.now();document.getElementById('lbCap').textContent='#'+n+' / '+a.length+' · ←/→切换 · Esc关闭';document.getElementById('lb').style.display='block';}
+function closeLb(){document.getElementById('lb').style.display='none';}
+document.addEventListener('keydown',e=>{if(document.getElementById('lb').style.display!=='block')return;const a=lbSlots();if(e.key==='Escape')closeLb();else if(e.key==='ArrowRight'){lbIdx=(lbIdx+1)%a.length;showLb();}else if(e.key==='ArrowLeft'){lbIdx=(lbIdx-1+a.length)%a.length;showLb();}});
+setInterval(()=>document.querySelectorAll('.live').forEach(el=>el.textContent=((Date.now()-+el.dataset.t)/1000).toFixed(1)+'s'),500);
+async function redraw(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/redraw',{method:'POST'});
+ clearInterval(timer);timer=setInterval(poll,2000);poll();}
+async function acceptSlot(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/accept',{method:'POST'});poll();}
+document.getElementById('zip').onclick=()=>location='/api/jobs/'+jobId+'/download.zip';
+</script></html>"""
+
+
+
+# --- v3/v4 fusion job (owner seq1128/1134/1136, relaxed seq1207/1211) --
+# Generic for any base-image type. Default mode=locked: overall
+# composition and the scene's own objects stay roughly in place, not
+# visibly recomposed; sky/weather/light MAY change across the five
+# with whole-scene relight, never pasted (indoor scenes vary interior
+# light, no invented sky). Whole-frame edit via free Agnes (default;
+# ModelScope too slow, last-resort fallback only, owner 2026-12-25);
+# Cloudflare klein whole-frame garbles text (probe 2026-12-25) so CF
+# is only a degraded fallback. People seq1106: East Asian appearance
+# + everyday Chinese casual clothing, blur allowed, group allowed,
+# no clear front faces. Acceptance seq1207: whole-image phone
+# snapshot; only obvious recomposition or pasted-on people fail --
+# magnified seams/brightness/ratios are not gates, locked-band diff
+# in meta is an internal record only. mode=multi: base is location
+# reference only (shots_v4).
+import io as _io
+import zipfile as _zipfile
+from concurrent.futures import ThreadPoolExecutor as _TPE
+from PIL import Image as _Image
+from providers import (ModelScopeProvider as _MS,
+                       CloudflareProvider as _CF,
+                       AgnesProvider as _AG,
+                       MockProvider as _MOCK)
+import fusion_v3 as _v3
+from error_rules import (MANUAL_CHECKLIST as _MANUAL,
+                         THUMB_MIN_PAIR_DIFF,
+                         gate_group as _gate_group,
+                         gate_slot as _gate_slot,
+                         detect_face_boxes as _detect_faces)
+from hedge import HedgeBudget, run_hedged
+import shots_v4 as _v4
+
+
+
+# --- automated gates (owner seq1303/1305: absorb errors into the
+# software once; do not hand-fix outputs one by one) ---
+FOUR_HARD_CHECKLIST = [
+    "light-colour linkage: whole frame relit, added layer same light",
+    "contact/occlusion: full base on flat support, contact shadow, "
+    "no pipe/rim/ledge straddle, no hand-object glue",
+    "semantic fit: person/item belongs to this scene, matte "
+    "desaturated prop, sign large characters legible",
+    "thumbnail separation: five distinguishable small, positions "
+    "mutually exclusive",
+]
+# THUMB_MIN_PAIR_DIFF imported from error_rules (single source,
+# calibrated 12.0; Pickle seq1334).
+
+
+def thumbnail_pair_diffs_images(images):
+    """Pairwise 32x32 mean-abs-diff between in-memory images.
+
+    Gate code uses this on a stable snapshot (Cue seq1370): it
+    never reopens slot files, so a concurrent redraw quarantining
+    another slot cannot raise mid-gate or swap the image judged."""
+    import itertools
+    thumbs = []
+    for im in images:
+        thumbs.append(list(im.convert("RGB").resize((32, 32)).getdata()))
+    out = []
+    for a, b in itertools.combinations(range(len(images)), 2):
+        diff = sum(abs(x - y) for pa, pb in zip(thumbs[a], thumbs[b])
+                   for x, y in zip(pa, pb)) / (32 * 32 * 3)
+        out.append({"pair": [a + 1, b + 1], "diff": round(diff, 1)})
+    return out
+
+
+def thumbnail_pair_diffs(paths):
+    """Path wrapper kept for callers/tests; loads each file once."""
+    images = []
+    for path in paths:
+        with _Image.open(path) as im:
+            images.append(im.convert("RGB"))
+    return thumbnail_pair_diffs_images(images)
+
+
+def _cv2_available():
+    try:
+        import cv2  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_429(exc):
+    # Structured status first; string fallback only with HTTP/status
+    # context (Pickle seq1462, same tightening as hedge.py seq1434):
+    # bare "429" would misfire on e.g. "timeout after 429 ms".
+    for attr in ("status", "status_code", "code"):
+        v = getattr(exc, attr, None)
+        if isinstance(v, int) and v == 429:
+            return True
+    return bool(re.search(
+        r"(?i)(?:^\s*429\b|\b(?:http(?:/\d(?:\.\d)?)?|"
+        r"status(?:\s*code)?)\b[=:\s]*429\b)", str(exc)))
+
+
+# Injectable for tests; production short backoff before one Agnes
+# retry (Pickle seq1453: 429 -> brief backoff retry, only then
+# degrade to Cloudflare low-res fallback).
+AGNES_429_BACKOFF_S = float(os.environ.get(
+    "PHOTO_FIVE_429_BACKOFF_S", "8"))
+
+
+# --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
+# Frontal-face detection alone misses back/side-view, small and
+# occluded people (the Shuanglongxiang base is exactly back-view).
+# Trigger = frontal face OR human-segmentation area fraction above
+# threshold. Seg unavailable / clean failure must surface as
+# needs_review in meta, never a silent prompt-only pass.
+HUMAN_SEG_THRESHOLD = 0.005  # 0.5% of frame
+# Below-threshold seg is NOT proof of no people (Cue seq1528):
+# a distant/occluded person can cover <0.5%. DETR person count
+# arbitrates every low-seg base too; DETR unavailable with seg
+# above this floor -> needs_review, never a silent pass.
+SMALL_SEG_UNVERIFIED_FLOOR = 0.001  # 0.1% of frame
+_HUMAN_SEG = {"session": None, "failed": False,
+              "fail_count": 0, "next_retry": 0.0}
+HUMAN_SEG_FN = None  # injectable for tests: fn(img)->fraction|None
+HUMAN_SEG_BACKEND_FN = None  # test seam: fn(img)->fraction, may raise
+DETR_FN = None  # injectable: fn(img)->person count|None (None=unavail)
+
+
+def _detr_person_count(img):
+    """Cloudflare DETR person count (free tier), None unavailable.
+    Measured 2026-12-25 on 8 scene bases: crowd 45, 7 empty
+    scenes 0 -- while rembg seg false-positived 0.56-8.7% on
+    empty landmark/night/vertical/closeup/indoor, which alone
+    would waste a clean call and risk deleting the subject."""
+    if DETR_FN is not None:
+        return DETR_FN(img)
+    try:
+        cf = _CF()
+        if not cf.available():
+            return None
+        return len(cf.detect_persons(img))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _human_seg_fraction(img):
+    """Fraction of frame covered by people (rembg u2net_human_seg,
+    local/free, already used by pipeline._rembg_alpha). None when
+    the segmenter is unavailable -- caller must not read that as
+    "no people"."""
+    if HUMAN_SEG_FN is not None:
+        return HUMAN_SEG_FN(img)
+    if _HUMAN_SEG["failed"]:
+        return None
+    if time.time() < _HUMAN_SEG["next_retry"]:
+        return None  # bounded backoff after a transient failure
+    try:
+        if HUMAN_SEG_BACKEND_FN is not None:
+            frac = HUMAN_SEG_BACKEND_FN(img)
+        else:
+            if _HUMAN_SEG["session"] is None:
+                from rembg import new_session
+                _HUMAN_SEG["session"] = new_session(
+                    "u2net_human_seg")
+            from rembg import remove
+            small = img.convert("RGB")
+            if max(small.size) > 1024:
+                small.thumbnail((1024, 1024), _Image.LANCZOS)
+            out = remove(small, session=_HUMAN_SEG["session"])
+            import numpy as _np
+            alpha = _np.asarray(out)[:, :, 3]
+            frac = float((alpha > 128).mean())
+    except ImportError as e:
+        # Only a missing dependency is cached as unavailable
+        # (Pickle seq1530 / Cue seq1531).
+        _HUMAN_SEG["failed"] = True
+        print(f"photo-five: human seg dependency missing: {e!r}",
+              file=sys.stderr)
+        return None
+    except Exception as e:  # noqa: BLE001
+        # Single init/inference failure: this call returns None
+        # (caller flags needs_review), later jobs retry after
+        # bounded backoff -- never a permanent fuse.
+        _HUMAN_SEG["session"] = None
+        _HUMAN_SEG["fail_count"] += 1
+        _backoff = min(60.0, 5.0 * 2 ** (_HUMAN_SEG["fail_count"] - 1))
+        _HUMAN_SEG["next_retry"] = time.time() + _backoff
+        print(f"photo-five: human seg call failed ({e!r}); "
+              f"retry after {_backoff:.0f}s", file=sys.stderr)
+        return None
+    _HUMAN_SEG["fail_count"] = 0
+    _HUMAN_SEG["next_retry"] = 0.0
+    return frac
+
+
+REDRAW_VARIANTS = [
+    ("原版", ""),
+    ("换位置姿态", " REDRAW VARIANT: clearly change the added subject's position and pose/state versus a typical first attempt, different clothing/object colour, keep the same weather and all locked-scene rules."),
+    ("换远近", " REDRAW VARIANT: place the added subject noticeably nearer or farther (mid/far ground, never extreme foreground), different pose and colour, keep the same weather and all locked-scene rules."),
+    ("换细节", " REDRAW VARIANT: different subject count or object choice that still fits the scene, different pose/position/colour, keep the same weather and all locked-scene rules."),
+]
+
+
+class FusionJob:
+    def __init__(self, job_id, workdir, mode="locked", gates_enabled=True):
+        # Owner seq1508: gates always on, no switch (page/env/
+        # param all ignored); they only flag needs_review and
+        # never block zip download (Pickle seq1509).
+        self.gates_enabled = True
+        self.id = job_id
+        self.dir = workdir
+        self.mode = mode if mode in ("locked", "multi") else "locked"
+        os.makedirs(workdir, exist_ok=True)
+        self.lock = threading.Lock()
+        # Per-slot single-flight (Cue seq1367): a second redraw of a
+        # running slot is rejected, never queued onto shared state /
+        # tmp file. Plain Lock (not RLock): start_redraw() claims in
+        # the handler thread and the worker thread releases it.
+        # Claim holders call _run_slot_locked() directly; everyone
+        # else goes through _run_slot()'s fail-fast acquire.
+        self._slot_locks = [threading.Lock() for _ in range(5)]
+        # _apply_gates touches all five slots: serialize it so two
+        # different-slot redraws cannot interleave gate verdicts.
+        self._gates_lock = threading.RLock()
+        # Serializes meta.json snapshot+write+replace as one unit
+        # (Cue seq1463): without it a slow older snapshot could
+        # os.replace over a newer one.
+        self._persist_lock = threading.Lock()
+        # Commit atomicity (Cue seq1380): a redraw's start transition
+        # (clear verdicts, status=running, quarantine file, drop the
+        # group verdict) and a gate round's verdict commit (snapshot
+        # revalidation + writing face/thumbnail/group verdicts) hold
+        # this lock, so they cannot interleave. Without it, a redraw
+        # starting between _snapshot_fresh() and the verdict writes
+        # still got the old five's verdict written over it. Held only
+        # for short state transitions, never across provider calls or
+        # gate computation.
+        self._commit_lock = threading.Lock()
+        # Test seam (seq1380 regression): called inside _commit_lock
+        # after the snapshot revalidates, before verdicts are written.
+        # Production leaves it None; a test hook must not synchronously
+        # start a redraw (it would block on _commit_lock) -- spawn a
+        # thread instead.
+        self._gate_commit_hook = None
+        self.cancel_event = threading.Event()
+        self.t0 = None
+        shots = _v3.SHOTS if self.mode == "locked" else _v4.SHOTS
+        # PHOTO_FIVE_PROVIDER really selects the primary engine
+        # (Pickle seq1334: it was documented but hardcoded Agnes).
+        # Default Agnes; ModelScope only when explicitly chosen or
+        # as last-resort fallback, never default (owner 2026-12-25).
+        _labels = {
+            "agnes": "Agnes agnes-image-2.1-flash（默认主引擎，免费五张并发；Cloudflare兜底，魔搭仅最后兜底）",
+            "cloudflare": "Cloudflare FLUX.2 klein（PHOTO_FIVE_PROVIDER 指定；Agnes/魔搭兜底）",
+            "modelscope": "ModelScope（PHOTO_FIVE_PROVIDER 指定，慢速精出；不作默认）",
+            "mock": "Mock 合成（离线自测，非 AI 生成）",
+        }
+        _want = os.environ.get("PHOTO_FIVE_PROVIDER", "agnes").strip().lower()
+        self.provider_name = _want if _want in _labels else "agnes"
+        self._provider_label_base = _labels[self.provider_name]
+        self.meta = {"job_id": job_id, "mode": self.mode,
+                     "provider": self.provider_name,
+                     "provider_label": _labels[self.provider_name],
+                     "fallback_providers": [],
+                     "pipeline": "fusion-" + self.mode,
+                     "gates_enabled": self.gates_enabled,
+                     # seq1452/1457 P0: slot status alone is NOT
+                     # "gates done" -- a poller snapshot taken
+                     # while face/thumbnail gates still ran read
+                     # 5x done + thumbnail incomplete and was
+                     # misreported as gate_fails empty. Readers
+                     # must wait for gates_status == complete.
+                     "gates_status": "pending",
+                     "cv2_available": _cv2_available(),
+                     "created": time.time(), "notes": [],
+                     "slots": [{"slot_id": i + 1, "depth_layer": self.mode,
+                                "subject_type": name, "pose_or_state": "",
+                                "status": "pending", "stage": "待生成",
+                                "variant_idx": 0, "variant_label": "原版",
+                                "redraw_count": 0,
+                                "checklist": FOUR_HARD_CHECKLIST}
+                               for i, (name, _) in enumerate(shots)]}
+        if _want not in _labels:
+            self.meta["notes"].append(
+                f"unknown PHOTO_FIVE_PROVIDER={_want!r}, using agnes")
+        self.base = None
+        self.shots = shots
+        self.hedge_budget = HedgeBudget(max_hedges=2)  # per batch
+
+    def _persist_meta(self):
+        """Atomically persist meta.json in the job dir (seq1457
+        P0): gate verdicts/metrics must survive on disk, not only
+        in the in-memory dict a poller may snapshot mid-gate."""
+        try:
+            # Snapshot+write+replace under one lock (Cue seq1463):
+            # a concurrent older snapshot must never land after a
+            # newer one and resurrect stale gate state on disk.
+            with self._persist_lock:
+                with self.lock:
+                    snap = copy.deepcopy(self.meta)
+                tmp = os.path.join(
+                    self.dir, f".meta.{uuid.uuid4().hex}.tmp")
+                with open(tmp, "w") as fh:
+                    json.dump(snap, fh, ensure_ascii=False)
+                os.replace(tmp, os.path.join(self.dir, "meta.json"))
+        except Exception as e:  # noqa: BLE001 - must not kill job
+            # Not silent (Cue seq1463): surface on stderr; the
+            # in-memory meta stays authoritative for the poller.
+            print(f"photo-five: meta persist failed job={self.id}: "
+                  f"{e!r}", file=sys.stderr)
+
+    def prepare(self, raw):
+        img = _Image.open(_io.BytesIO(raw)).convert("RGB")
+        img.save(os.path.join(self.dir, "orig.png"))
+        w, h = img.size
+        scale = min(1.0, 2400 / max(w, h))  # keep original res (seq1112)
+        self.base = img.resize((int(w * scale), int(h * scale)),
+                               _Image.LANCZOS) if scale < 1 else img
+        self.orig = self.base.copy()
+        self._cleaned = False
+        self.meta["base_size"] = list(self.base.size)
+        self._persist_meta()
+
+    def _propagate_clean_base_review(self):
+        """Cue seq1528: clean_base_needs_review must reach the
+        five slots and the UI, not sit in meta alone. Every
+        finished slot is demoted done -> needs_review with a
+        visible gate_fails entry; pending/running slots carry
+        the flag and are demoted when they finish (called again
+        at slot finish and in _apply_gates). Zip stays allowed
+        (owner seq1508: gates flag, never block download); a
+        user accept records the override explicitly."""
+        if not self.meta.get("clean_base_needs_review"):
+            return
+        for slot in self.meta["slots"]:
+            slot["clean_base_needs_review"] = True
+            fails = slot.setdefault("gate_fails", [])
+            if "clean_base_unverified" not in fails:
+                fails.append("clean_base_unverified")
+            _ov = slot.get("gate_override") or {}
+            if slot["status"] == "done" and not (
+                    _ov.get("accepted_by") == "user"
+                    and _ov.get("clean_base_needs_review")):
+                # A user who saw the flag and accepted stays
+                # accepted across later gate rounds.
+                slot["status"] = "needs_review"
+                slot["stage"] = "待复核"
+
+    def _clean_original_people(self):
+        """seq1491 + seq1519/1520: base with people -> clear
+        originals FIRST (one edit), five shots then add new
+        mid/far people on the clean base. Trigger = frontal face
+        OR human-seg area > HUMAN_SEG_THRESHOLD (back/side/small/
+        occluded people included). Empty/still-life bases skip the
+        extra call. Seg unavailable or clean failure is recorded
+        as clean_base_needs_review -- never a silent prompt-only
+        pass (Cue seq1520)."""
+        if getattr(self, "_cleaned", False) or self.provider_name == "mock":
+            return
+        self._cleaned = True
+        try:
+            boxes = _detect_faces(self.base)
+        except Exception:
+            boxes = []
+        frac = _human_seg_fraction(self.base)
+        self.meta["original_faces"] = len(boxes)
+        self.meta["human_seg_fraction"] = (
+            None if frac is None else round(frac, 4))
+        if not boxes and frac is None:
+            detr = _detr_person_count(self.base)
+            self.meta["original_persons_detr"] = detr
+            if detr == 0:
+                self.meta["clean_base"] = (
+                    "DETR 0 persons, no clean (seg unavailable)")
+                self.meta["clean_base_needs_review"] = False
+                self._persist_meta()
+                return
+            self.meta["clean_base"] = (
+                "human seg unavailable, original people unverified")
+            self.meta["clean_base_needs_review"] = True
+            self._propagate_clean_base_review()
+            self._persist_meta()
+            return
+        if not boxes and frac <= HUMAN_SEG_THRESHOLD:
+            # Cue seq1528: seg <=0.5% does not prove nobody --
+            # distant/occluded people are smaller than that.
+            # DETR arbitrates: >=1 person -> clean anyway;
+            # 0 -> confirmed empty; unavailable with seg above
+            # the floor -> needs_review, not a silent pass.
+            detr = _detr_person_count(self.base)
+            self.meta["original_persons_detr"] = detr
+            if detr == 0:
+                self.meta["clean_base"] = (
+                    f"no original people (seg {frac:.4f} <= "
+                    f"{HUMAN_SEG_THRESHOLD}, DETR 0 persons)")
+                self.meta["clean_base_needs_review"] = False
+                self._persist_meta()
+                return
+            if detr is None and frac <= SMALL_SEG_UNVERIFIED_FLOOR:
+                self.meta["clean_base"] = (
+                    f"no original people (seg {frac:.4f} <= "
+                    f"{SMALL_SEG_UNVERIFIED_FLOOR}, DETR unavailable)")
+                self.meta["clean_base_needs_review"] = False
+                self._persist_meta()
+                return
+            if detr is None:
+                self.meta["clean_base"] = (
+                    f"small-person check unverified (seg "
+                    f"{frac:.4f}, DETR unavailable), needs review")
+                self.meta["clean_base_needs_review"] = True
+                self._propagate_clean_base_review()
+                self._persist_meta()
+                return
+            # detr >= 1: fall through to the clean edit below
+            # (small/distant/occluded original person).
+        # Seg/face alone false-positive on empty scenes (measured
+        # 2026-12-25, 8 bases: seg 2.6-8.7% indoor/closeup/
+        # vertical, Haar faces on empty closeup/indoor); DETR
+        # confirms real people (back/side included, crowd=45,
+        # 7 empty=0) before burning a clean call / deleting a
+        # subject. DETR unavailable -> conservative: clean anyway.
+        detr = _detr_person_count(self.base)
+        self.meta["original_persons_detr"] = detr
+        if detr == 0:
+            self.meta["clean_base"] = (
+                f"DETR 0 persons, no clean (faces={len(boxes)} "
+                f"seg={frac} false positive)")
+            self.meta["clean_base_needs_review"] = False
+            self._persist_meta()
+            return
+        prompt = ("Remove every person from this photo completely. "
+                  "Rebuild the background behind them naturally -- "
+                  "ground, walls, vegetation, signs continue "
+                  "seamlessly. No residual face, body, clothes or "
+                  "shadow of any person. Keep everything else, "
+                  "composition, light and colours exactly as-is. "
+                  "Add nobody and nothing new.")
+        try:
+            img = _AG(timeout=300).edit(self.base, prompt).convert("RGB")
+            img.save(os.path.join(self.dir, "clean_base.png"))
+            self.base = img
+            # Post-clean local re-verify (Cue seq1524): a returned
+            # edit is not proof people are gone. Residual seg over
+            # threshold (or seg now unavailable) -> needs_review.
+            resid = _human_seg_fraction(img)
+            self.meta["clean_base_residual_fraction"] = (
+                None if resid is None else round(resid, 4))
+            if resid is None or resid > HUMAN_SEG_THRESHOLD:
+                self.meta["clean_base"] = (
+                    f"clean returned but residual unverified/high "
+                    f"(resid {resid}), needs review")
+                self.meta["clean_base_needs_review"] = True
+            else:
+                self.meta["clean_base"] = (
+                    f"original people cleared first "
+                    f"({len(boxes)} face(s), seg {frac}, "
+                    f"resid {resid:.4f})")
+                self.meta["clean_base_needs_review"] = False
+        except Exception as e:  # noqa: BLE001
+            self.meta["clean_base"] = (
+                f"clean failed, needs review: {e}")[:160]
+            self.meta["clean_base_needs_review"] = True
+        self._propagate_clean_base_review()
+        self._persist_meta()
+
+    def _prompt(self, shot):
+        return (_v3.KEEP if self.mode == "locked" else _v4.COMMON) + shot
+
+    def _locked_weather(self, shot):
+        """Whole-frame weather+people edit; internal locked-band diff."""
+        import numpy as _np
+        base = self.base
+        img = _MS(timeout=600).edit(base, self._prompt(shot)).convert("RGB")
+        if img.size != base.size:
+            # 禁默默非等比拉伸（共识 seq1434：2000x1200→2048x1149 差
+            # 约6.9% 会变形）；比例差>2% 显式失败，舍入级差异才 resize。
+            _ar_b = base.size[0] / base.size[1]
+            _ar_i = img.size[0] / img.size[1]
+            if abs(_ar_i / _ar_b - 1) > 0.02:
+                raise ValueError(
+                    f"locked_weather 比例不符 base={base.size} "
+                    f"out={img.size}，拒绝非等比拉伸")
+            img = img.resize(base.size, _Image.LANCZOS)
+        w, h = base.size
+        band = (int(w * 0.30), int(h * 0.33), int(w * 0.72), int(h * 0.58))
+        a = _np.asarray(base.crop(band)).astype(int)
+        b = _np.asarray(img.crop(band)).astype(int)
+        return img, {"locked_band_mean_abs_diff":
+                     round(float(abs(a - b).mean()), 2)}
+
+    def _agnes_plain(self, shot, slot=0):
+        """Agnes whole-frame edit (30.3s measured), no paste-back.
+
+        The old museum sign-region lockback paste was removed
+        2026-12-25 (owner seq1207/1211): it hard-pasted a fixed
+        trapezoid of the base image, which is exactly the pasted-on
+        look the owner ruled out and wrong for other scene types.
+        Whole-frame fusion only."""
+        return _AG(timeout=300).edit(self.base, self._prompt(shot), slot=slot)
+
+    def _provider_edit(self, name, shot, slot=0):
+        """One engine call. Only Agnes is hedged (60s; ~30s measured).
+        ModelScope normally takes 112-347s, so a 60s hedge there
+        double-fires almost every time and burns double quota
+        (Pickle seq1334) -- fallbacks and explicit ModelScope /
+        Cloudflare / mock run direct, never hedged."""
+        if name == "agnes":
+            return run_hedged(lambda: self._agnes_plain(shot, slot),
+                              60.0, self.hedge_budget)
+        if name == "cloudflare":
+            return _CF().edit(self.base, self._prompt(shot))
+        if name == "modelscope":
+            return _MS(timeout=600).edit(self.base, self._prompt(shot))
+        return _MOCK().edit(self.base, self._prompt(shot))
+
+    def _run_slot(self, i):
+        """Single-flight per slot (Cue seq1367). Returns False at
+        once if this slot is already running -- no state,
+        quarantine, or tmp file is touched by the loser."""
+        if not self._slot_locks[i].acquire(blocking=False):
+            return False
+        try:
+            self._run_slot_locked(i)
+            return True
+        finally:
+            self._slot_locks[i].release()
+
+    def _run_slot_locked(self, i, _auto=0):
+        name, shot = self.shots[i]
+        slot = self.meta["slots"][i]
+        _vlabel, _vsuffix = REDRAW_VARIANTS[slot.get("variant_idx", 0) % len(REDRAW_VARIANTS)]
+        slot["variant_label"] = _vlabel
+        shot = shot + _vsuffix
+        # Start transition is atomic vs gate verdict commits
+        # (Cue seq1380): either a gate round commits its verdicts
+        # first and this transition then clears them, or this
+        # transition lands first and that round's revalidation sees
+        # status=running / quarantined file and falls back to
+        # incomplete five. No interleaving writes a stale verdict
+        # over a running slot.
+        with self._commit_lock:
+            # Redraw must not carry the previous image's verdicts
+            # (Pickle seq1334): clear stale fail/gate/override fields
+            # before regenerating; _apply_gates re-derives the rest.
+            for _k in ("fail_reason", "thumbnail_flag", "gate_override",
+                       "gate_fails", "face_gate", "face_gate_detail",
+                       "gate_skipped", "provider", "manual_checklist",
+                       "manual_checklist_status", "composition",
+                       "output_size", "retry_note",
+                       "clean_base_needs_review"):
+                slot.pop(_k, None)
+            slot["status"] = "running"
+            slot["stage"] = "生成中"
+            slot["started_at_ms"] = int(time.time() * 1000)
+            slot["prompt"] = self._prompt(shot)
+            # Quarantine the previous image before regenerating (Cue
+            # seq1355): a failed/in-progress redraw must never deliver,
+            # gate, or zip the old slotN.jpg as if it were this round's.
+            _old = os.path.join(self.dir, f"slot{i + 1}.jpg")
+            if os.path.exists(_old):
+                os.replace(_old,
+                           os.path.join(self.dir, f"slot{i + 1}.prev.jpg"))
+            # The five this group verdict judged no longer exists:
+            # drop it (and pair flags) now, not when the redraw
+            # finishes, so no stale pass shows while running.
+            for _s in self.meta["slots"]:
+                _s.pop("thumbnail_flag", None)
+            self.meta["thumbnail_check"] = {
+                "skipped": "incomplete five",
+                "valid_slots": [s["slot_id"] for s in self.meta["slots"]
+                                if s["status"] in ("done", "needs_review")]}
+            self.meta["group_gate_fails"] = []
+            self.meta["group_gate_skipped"] = "incomplete five"
+            self.meta["gates_status"] = "pending"
+        self._persist_meta()
+        self.t0 = self.t0 or time.time()  # direct _run_slot safety
+        t0 = time.time()
+        # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
+        # free engines in preference order (Agnes, Cloudflare,
+        # ModelScope last). Explicit mock stays offline: no fallback
+        # to a real engine.
+        if self.provider_name == "mock":
+            chain = ["mock"]
+        else:
+            chain = [self.provider_name] + [
+                n for n in ("agnes", "cloudflare", "modelscope")
+                if n != self.provider_name]
+        failures = []
+        for pname in chain:
+            slot["stage"] = f"生成中({pname})"
+            try:
+                try:
+                    img = self._provider_edit(pname, shot, i)
+                except Exception as e:  # noqa: BLE001
+                    slot["stage"] = "限流等待重试"
+                    # Agnes 429: one short-backoff retry before
+                    # degrading (seq1453/1457 P1). Other engines /
+                    # errors fall through to the fallback chain.
+                    if pname != "agnes" or not _is_429(e):
+                        raise
+                    slot["retry_note"] = (
+                        f"agnes 429, backoff {AGNES_429_BACKOFF_S}s "
+                        "then one retry")
+                    time.sleep(AGNES_429_BACKOFF_S)
+                    img = self._provider_edit(pname, shot, i)
+                # Atomic publish: a half-written file must never be
+                # served/zipped as a finished slot (Cue seq1355).
+                # Unique tmp per attempt (Cue seq1367): even a
+                # future lock bypass cannot share a tmp path.
+                _tmp = os.path.join(
+                    self.dir, f"slot{i + 1}.{uuid.uuid4().hex}.tmp.jpg")
+                try:
+                    img.save(_tmp, quality=94)
+                    os.replace(_tmp, os.path.join(self.dir,
+                                                   f"slot{i + 1}.jpg"))
+                except Exception:
+                    if os.path.exists(_tmp):
+                        os.remove(_tmp)
+                    raise
+                slot["status"] = "done"
+                slot["provider"] = pname
+                if failures:
+                    slot["fail_reason"] = (
+                        "; ".join(failures) + f"; {pname} fallback")
+                    # Top-level label must not keep claiming only the
+                    # primary when a fallback produced the image
+                    # (Cue seq1336).
+                    with self.lock:
+                        if pname not in self.meta["fallback_providers"]:
+                            self.meta["fallback_providers"].append(pname)
+                        self.meta["provider_label"] = (
+                            self._provider_label_base + "（实际兜底含 "
+                            + "/".join(self.meta["fallback_providers"])
+                            + "）")
+                break
+            except Exception as e:  # noqa: BLE001 - free fallbacks
+                failures.append(f"{pname} failed ({e})"[:200])
+        else:
+            slot["status"] = "failed"
+            slot["stage"] = "失败"
+            slot["fail_reason"] = "; ".join(failures)
+        # error-class auto gate (owner seq1303): gross measurable
+        # defects -> needs_review, never silently done; manual
+        # checklist recorded for human/dual review.
+        if slot["status"] == "done":
+            slot["stage"] = "自动闸检查"
+            slot["manual_checklist"] = _MANUAL
+            slot["manual_checklist_status"] = "pending"
+            if not self.gates_enabled:
+                # One-click gate skip (Pickle seq1312): true night /
+                # fog / vivid-sign scenes must not be false-killed.
+                slot["gate_fails"] = []
+                slot["gate_skipped"] = "gates disabled by user/env"
+                slot["composition"] = {"status": "skipped:gates_disabled"}
+            else:
+                _metrics = {}
+                try:
+                    _img = _Image.open(os.path.join(self.dir, f"slot{i + 1}.jpg"))
+                    slot["output_size"] = list(_img.size)
+                    slot["gate_fails"] = _gate_slot(
+                        _img, self.base, mode=self.mode,
+                        metrics_out=_metrics, shot_name=name,
+                        original=getattr(self, "orig", None))
+                except Exception as e:  # noqa: BLE001
+                    slot["gate_fails"] = [f"gate_error:{e}"]
+                # Metrics persist pass or fail (seq1457 P0).
+                slot["composition"] = _metrics or {
+                    "status": "gate_error"}
+                if slot["gate_fails"]:
+                    slot["status"] = "needs_review"
+                    # seq1491: bright-green / original-residual
+                    # fail -> auto redraw once, no manual click.
+                    _auto_fails = [f for f in slot["gate_fails"]
+                                   if f.startswith(
+                                       ("bright_green_lockback",
+                                        "original_person_residual"))]
+                    if _auto_fails and _auto < 1:
+                        slot["auto_redraw"] = (
+                            "auto redraw once: " + ",".join(_auto_fails))
+                        self._persist_meta()
+                        self._run_slot_locked(i, _auto + 1)
+                        return
+        # Cue seq1528: unverified clean base demotes this slot
+        # (and any finished siblings) -- never a silent done.
+        self._propagate_clean_base_review()
+        if slot["status"] in ("done", "needs_review"):
+            slot["stage"] = "完成" if slot["status"] == "done" else "待复核"
+        slot["elapsed_ms"] = int((time.time() - t0) * 1000)
+        with self.lock:
+            done = [s for s in self.meta["slots"]
+                    if s["status"] in ("done", "needs_review")]
+            if done and "first_image_ms" not in self.meta:
+                self.meta["first_image_ms"] = int((time.time() - self.t0) * 1000)
+            if len(done) == 5:
+                self.meta["total_5_ms"] = int((time.time() - self.t0) * 1000)
+        self._persist_meta()
+
+
+    def _apply_gates(self):
+        # All gates_status transitions inside _gates_lock (Pickle
+        # seq1462): setting "running" outside let a concurrent
+        # finisher's "complete" be overwritten back to "running".
+        try:
+            with self._gates_lock:
+                self.meta["gates_status"] = "running"
+                self.meta.pop("gates_error", None)
+                try:
+                    self._apply_gates_locked()
+                except Exception as e:
+                    # Cue seq1463: a gate exception must not leave
+                    # gates_status stuck on "running" with no
+                    # persist; record it, mark pending, re-raise.
+                    self.meta["gates_status"] = "pending"
+                    self.meta["gates_error"] = repr(e)
+                    raise
+                if self.meta.get("gates_status") == "running":
+                    # incomplete five: not complete
+                    self.meta["gates_status"] = "pending"
+                else:
+                    self.meta.pop("gates_error", None)
+        finally:
+            self._persist_meta()
+
+    def _apply_gates_locked(self):
+        """Face gate per slot + thumbnail-separation gate over the
+        five. Fail/skipped -> needs_review, never silently done.
+        Gates are always on (owner seq1508, no switch); the
+        gates_enabled=False branch below is unreachable legacy."""
+        # Stale thumbnail flags from a previous five must not survive
+        # a redraw that now passes (Pickle seq1334).
+        for slot in self.meta["slots"]:
+            slot.pop("thumbnail_flag", None)
+        # Cue seq1528: group round must not leave a done slot
+        # standing on an unverified clean base.
+        self._propagate_clean_base_review()
+        if not self.gates_enabled:
+            self.meta["gates_status"] = "complete"
+            with self._commit_lock:
+                self.meta["thumbnail_check"] = {"skipped": "gates disabled"}
+                self.meta["group_gate_fails"] = []
+                self.meta.pop("group_gate_skipped", None)
+                for slot in self.meta["slots"]:
+                    if slot["status"] == "running":
+                        continue  # its start transition cleared verdicts
+                    slot["face_gate"] = "skipped"
+                    slot["face_gate_detail"] = "gates disabled by user/env"
+            return
+        def face_gate(img):
+            # Frontal only: side profile / back / bowed are allowed.
+            try:
+                import cv2
+                import numpy as _np
+            except Exception as e:  # noqa: BLE001
+                return "skipped", f"opencv unavailable: {e}"
+            try:
+                cascade = cv2.CascadeClassifier(
+                    cv2.data.haarcascades
+                    + "haarcascade_frontalface_default.xml")
+                if cascade.empty():
+                    return "skipped", "haar cascade failed to load"
+                grey = cv2.cvtColor(_np.asarray(img), cv2.COLOR_RGB2GRAY)
+                ms = max(36, int(img.size[1] * 0.04))
+                # minNeighbors=10 calibrated 2026-12-25: 6 false-fired
+                # on stone/sign texture in no-people shots (2 hits x2),
+                # 10 -> 0 false hits on that group.
+                faces = cascade.detectMultiScale(
+                    grey, 1.1, 10, minSize=(ms, ms))
+                if len(faces):
+                    # Strong positive (Cue seq1404): a hit that
+                    # survives minNeighbors=20. Calibrated
+                    # 2026-12-25: spring slot2 stone/sign false
+                    # boxes (2 at mn=10) die at mn=20; a real
+                    # frontal face survives mn=30. Item-only
+                    # slots exempt only the weak hits.
+                    strong = cascade.detectMultiScale(
+                        grey, 1.1, 20, minSize=(ms, ms))
+                    if len(strong):
+                        return "fail", ("STRONG frontal face(s): "
+                                        f"{strong.tolist()}")
+                    return "fail", f"frontal face(s): {faces.tolist()}"
+                return "pass", "no frontal face"
+            except Exception as e:  # noqa: BLE001
+                return "skipped", f"face detector error: {e}"
+        # Stable five-image snapshot (Cue seq1370): load each valid
+        # slot once into memory with its file identity. Face,
+        # thumbnail and group gates all judge these in-memory
+        # images -- no file is reopened, so another slot's redraw
+        # quarantining its jpg mid-gate cannot raise or swap the
+        # judged image. Before any verdict is applied, identity +
+        # status are rechecked; a slot that started redrawing (or
+        # was replaced) since the snapshot makes this round
+        # "incomplete five" instead of judging a stale five. That
+        # redraw re-applies gates when it finishes.
+        def _sig(path):
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+        snapshot = [None] * 5  # {img, sig} per valid slot
+        face_verdicts = [None] * 5  # deferred to the atomic commit
+        for i, slot in enumerate(self.meta["slots"]):
+            path = os.path.join(self.dir, f"slot{i + 1}.jpg")
+            if slot["status"] not in ("done", "needs_review"):
+                continue
+            sig = _sig(path)
+            if sig is None:
+                continue
+            try:
+                with _Image.open(path) as _im:
+                    img = _im.convert("RGB")
+            except Exception:  # noqa: BLE001 - quarantined mid-gate
+                continue
+            if _sig(path) != sig or slot["status"] not in (
+                    "done", "needs_review"):
+                continue
+            snapshot[i] = {"img": img, "sig": sig}
+            verdict, detail = face_gate(img)
+            if _sig(path) != sig or slot["status"] not in (
+                    "done", "needs_review"):
+                snapshot[i] = None
+                continue
+            face_verdicts[i] = (verdict, detail)
+
+        def _fresh_i(i):
+            snap = snapshot[i]
+            if snap is None:
+                return False
+            slot = self.meta["slots"][i]
+            if slot["status"] not in ("done", "needs_review"):
+                return False
+            return _sig(os.path.join(
+                self.dir, f"slot{i + 1}.jpg")) == snap["sig"]
+
+        def _snapshot_fresh():
+            return all(_fresh_i(i) for i in range(5))
+
+        # Commit helpers: callers hold _commit_lock (Cue seq1380), so
+        # revalidation and verdict writes are atomic vs a redraw's
+        # start transition.
+        def _apply_face_verdicts():
+            for i, slot in enumerate(self.meta["slots"]):
+                if _fresh_i(i) and face_verdicts[i]:
+                    verdict, detail = face_verdicts[i]
+                    # Item-only slots 2/4 (both modes stagger NO
+                    # people): Haar false-fires on stone/sign
+                    # texture (spring slot2, seq1395) -- record the
+                    # verdict as evidence, never demote on it; a
+                    # real added person stays on the manual
+                    # checklist. People slots keep the hard gate.
+                    # Cue seq1404: exemption covers WEAK Haar
+                    # hits only. A STRONG hit (survives
+                    # minNeighbors=20, see face_gate) in an
+                    # item-only slot means the model likely
+                    # inserted a real front face -> needs_review
+                    # like a people slot. Residual tradeoff: a
+                    # real face too small/soft to survive mn=20
+                    # still passes the auto gate here; recorded
+                    # detail + manual checklist are the catch.
+                    if (i in (1, 3) and verdict != "pass"
+                            and not detail.startswith("STRONG")):
+                        slot["face_gate"] = "skipped_item_only"
+                        slot["face_gate_detail"] = (
+                            detail + "; item-only slot, Haar "
+                            "false-positive prone, not demoted")
+                        continue
+                    slot["face_gate"] = verdict
+                    slot["face_gate_detail"] = detail
+                    if verdict != "pass":
+                        slot["status"] = "needs_review"
+                elif slot["status"] != "running":
+                    slot.pop("face_gate", None)
+                    slot.pop("face_gate_detail", None)
+                # running: its start transition already cleared these;
+                # never write a verdict over it.
+
+        def _incomplete(detail=None):
+            # Never keep the previous round's verdict (Cue seq1355).
+            _apply_face_verdicts()
+            self.meta["thumbnail_check"] = {
+                "skipped": "incomplete five",
+                "valid_slots": [i + 1 for i in range(5) if _fresh_i(i)]}
+            if detail:
+                self.meta["thumbnail_check"]["detail"] = detail
+            self.meta["group_gate_fails"] = []
+            self.meta["group_gate_skipped"] = "incomplete five"
+
+        if not all(snapshot) or not _snapshot_fresh():
+            with self._commit_lock:
+                _incomplete()
+            return
+        try:
+            pairs = thumbnail_pair_diffs_images(
+                [snap["img"] for snap in snapshot])
+            group_fails = _gate_group(
+                [snap["img"] for snap in snapshot])
+        except Exception as e:  # noqa: BLE001
+            # Any gate-computation failure on the snapshot is an
+            # incomplete five, never a crashed gate round (seq1370).
+            with self._commit_lock:
+                _incomplete(f"gate computation failed: {e}")
+            return
+        worst = min(pairs, key=lambda d: d["diff"])
+        # Atomic commit (Cue seq1380): revalidate + write under
+        # _commit_lock. A redraw starting before this lock lands its
+        # transition first and revalidation fails -> incomplete five;
+        # a redraw starting after waits, then clears these verdicts.
+        # There is no check-then-write window left.
+        with self._commit_lock:
+            if not _snapshot_fresh():
+                _incomplete("slot changed during gate computation")
+                return
+            if self._gate_commit_hook is not None:
+                self._gate_commit_hook()
+            _apply_face_verdicts()
+            self.meta["thumbnail_check"] = {
+                "pairs": pairs, "min_pair": worst,
+                "threshold": THUMB_MIN_PAIR_DIFF,
+                "pass": worst["diff"] >= THUMB_MIN_PAIR_DIFF}
+            if worst["diff"] < THUMB_MIN_PAIR_DIFF:
+                for n in worst["pair"]:
+                    slot = self.meta["slots"][n - 1]
+                    if slot["status"] == "done":
+                        slot["status"] = "needs_review"
+                    slot["thumbnail_flag"] = (
+                        f"pair {worst['pair']} diff {worst['diff']} "
+                        f"< {THUMB_MIN_PAIR_DIFF}: five not "
+                        "distinguishable at thumbnail size")
+            # Only this round's valid snapshot counts -- file existence
+            # alone must not resurrect an old image (Cue seq1355).
+            self.meta["group_gate_fails"] = group_fails
+            self.meta.pop("group_gate_skipped", None)
+            self.meta["gates_status"] = "complete"
+        self._persist_meta()
+
+    def run_all(self):
+        self.t0 = time.time()
+        self._clean_original_people()
+        with _TPE(max_workers=5) as ex:
+            futs = []
+            for i in range(5):
+                futs.append(ex.submit(self._run_slot, i))
+                time.sleep(1.6)
+            for f in futs:
+                f.result()
+        self._apply_gates()  # incl. group_gate_fails recompute
+
+    def _bump_variant(self, i):
+        slot = self.meta["slots"][i]
+        slot["redraw_count"] = slot.get("redraw_count", 0) + 1
+        slot["variant_idx"] = slot["redraw_count"] % len(REDRAW_VARIANTS)
+        slot["variant_label"] = REDRAW_VARIANTS[slot["variant_idx"]][0]
+
+    def redraw(self, n):
+        """Synchronous redraw. False = slot already running
+        (rejected, nothing touched); True = ran to completion."""
+        if not self._slot_locks[n - 1].acquire(blocking=False):
+            return False
+        try:
+            self._bump_variant(n - 1)
+            self.t0 = self.t0 or time.time()
+            self._run_slot_locked(n - 1)
+            self._apply_gates()
+            return True
+        finally:
+            self._slot_locks[n - 1].release()
+
+    def start_redraw(self, n):
+        """Async redraw for the HTTP handler: claim the slot
+        synchronously so a double-click gets an immediate
+        rejection (409), not a second competing thread
+        (Cue seq1367). False = already running."""
+        if not self._slot_locks[n - 1].acquire(blocking=False):
+            return False
+
+        self._bump_variant(n - 1)
+        def _work():
+            try:
+                self.t0 = self.t0 or time.time()
+                self._run_slot_locked(n - 1)
+                self._apply_gates()
+            finally:
+                self._slot_locks[n - 1].release()
+
+        threading.Thread(target=_work, daemon=True).start()
+        return True
+
+    def accept(self, n):
+        """One-click gate override (Pickle seq1312): user accepts a
+        needs_review slot as-is (night/fog/vivid sign false-kill).
+        Records the override, never erases the gate evidence."""
+        slot = self.meta["slots"][n - 1]
+        # Same commit lock: accept must not flip a slot a redraw has
+        # just claimed back to done (seq1380 class).
+        with self._commit_lock:
+            if slot["status"] == "needs_review":
+                slot["status"] = "done"
+                slot["manual_checklist_status"] = "accepted_by_user"
+                slot["gate_override"] = {
+                    "accepted_by": "user", "at": time.time(),
+                    "gate_fails": slot.get("gate_fails", []),
+                    "face_gate": slot.get("face_gate"),
+                    "clean_base_needs_review": bool(
+                        self.meta.get("clean_base_needs_review")),
+                    "thumbnail_flag": slot.get("thumbnail_flag")}
+        self._persist_meta()
+        return slot
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def zip_bytes(self):
+        buf = _io.BytesIO()
+        with _zipfile.ZipFile(buf, "w", _zipfile.ZIP_DEFLATED) as z:
+            for i in range(1, 6):
+                # Only this round's valid slots ship; a leftover file
+                # for a failed/running slot must not be packaged
+                # (Cue seq1355).
+                if self.meta["slots"][i - 1]["status"] not in (
+                        "done", "needs_review"):
+                    continue
+                p = os.path.join(self.dir, f"slot{i}.jpg")
+                try:
+                    if os.path.exists(p):
+                        z.write(p, f"slot{i}.jpg")
+                except FileNotFoundError:
+                    continue  # quarantined by a concurrent redraw
+            z.writestr("meta.json", json.dumps(self.meta, ensure_ascii=False))
+        return buf.getvalue()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/quota":
+            import datetime
+            qpath = os.path.join(JOBS_DIR, "quota.json")
+            q = {}
+            if os.path.exists(qpath):
+                try:
+                    q = json.load(open(qpath))
+                except Exception:
+                    q = {}
+            today = datetime.date.today().isoformat()
+            return self._json({"date": today, "used_today": q.get(today, {}),
+                               "note": "free engines only; real cap is "
+                                       "account-side (ModelScope 魔粒 / "
+                                       "Cloudflare neurons); quota out = stop, "
+                                       "never auto-switch to paid"})
+        parts = path.strip("/").split("/")
+        if len(parts) >= 3 and parts[0] == "api" and parts[1] == "jobs":
+            job = JOBS.get(parts[2])
+            if not job:
+                return self._json({"error": "job not found"}, 404)
+            if len(parts) == 3:
+                return self._json(job.meta)
+            if len(parts) == 4 and parts[3] == "download.zip":
+                data = job.zip_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition",
+                                 "attachment; filename=photo-five.zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if len(parts) == 5 and parts[3] == "slots" and parts[4].endswith(".jpg"):
+                f = os.path.join(job.dir, "slot" + parts[4])
+                # Serve only a valid current-round slot; a failed or
+                # in-progress redraw must not show the old image
+                # (Cue seq1355).
+                try:
+                    _n = int(parts[4][:-4])
+                    _valid = 1 <= _n <= 5 and job.meta["slots"][_n - 1][
+                        "status"] in ("done", "needs_review")
+                except (ValueError, IndexError, KeyError):
+                    _valid = False
+                if not _valid or not os.path.exists(f):
+                    return self._json({"error": "not ready"}, 404)
+                data = open(f, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        parts = path.strip("/").split("/")
+        if path == "/api/jobs":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                return self._json({"error": "bad Content-Length"}, 400)
+            if length <= 0 or length > 25 * 1024 * 1024:
+                return self._json({"error": "upload size out of range"}, 413)
+            raw = self.rfile.read(length)
+            if not raw:
+                return self._json({"error": "empty upload"}, 400)
+            job_id = uuid.uuid4().hex[:12]
+            from urllib.parse import parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            mode = qs.get("mode", ["locked"])[0]
+            job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id), mode)
+            JOBS[job_id] = job
+            try:
+                job.prepare(raw)
+            except Exception as e:
+                return self._json({"error": f"prepare failed: {e}"}, 400)
+            threading.Thread(target=job.run_all, daemon=True).start()
+            return self._json(job.meta, 201)
+        if len(parts) == 6 and parts[0] == "api" and parts[3] == "slots" \
+                and parts[5] == "redraw":
+            job = JOBS.get(parts[2])
+            if not job:
+                return self._json({"error": "job not found"}, 404)
+            try:
+                n = int(parts[4])
+            except ValueError:
+                return self._json({"error": "bad slot"}, 400)
+            if not 1 <= n <= 5:
+                return self._json({"error": "bad slot"}, 400)
+            # Claim synchronously: double-click / second tab on a
+            # running slot gets 409, not a competing thread
+            # (Cue seq1367).
+            if not job.start_redraw(n):
+                return self._json(
+                    {"ok": False, "slot": n,
+                     "error": "slot already running"}, 409)
+            return self._json({"ok": True, "slot": n})
+        if len(parts) == 6 and parts[0] == "api" and parts[3] == "slots" \
+                and parts[5] == "accept":
+            job = JOBS.get(parts[2])
+            if not job:
+                return self._json({"error": "job not found"}, 404)
+            try:
+                n = int(parts[4])
+            except ValueError:
+                return self._json({"error": "bad slot"}, 400)
+            if not 1 <= n <= 5:
+                return self._json({"error": "bad slot"}, 400)
+            slot = job.accept(n)
+            return self._json({"ok": True, "slot": n,
+                               "status": slot["status"]})
+        if len(parts) == 4 and parts[0] == "api" and parts[3] == "cancel":
+            job = JOBS.get(parts[2])
+            if not job:
+                return self._json({"error": "job not found"}, 404)
+            job.cancel()
+            return self._json({"ok": True, "cancelled": True})
+        self._json({"error": "not found"}, 404)
+
+
+def _ensure_cv2_env():
+    """Service must run where cv2 exists (seq1457 P0): system
+    python3 has no cv2, so composition/face gates would only
+    report cv2_unavailable. If cv2 is missing here but the project
+    venv has it, re-exec into the venv once."""
+    if _cv2_available():
+        import cv2
+        return f"cv2 {cv2.__version__} ({sys.executable})"
+    venv_py = os.path.join(ROOT, ".venv", "bin", "python")
+    if (os.path.exists(venv_py)
+            and os.path.abspath(sys.executable)
+            != os.path.abspath(venv_py)
+            and os.environ.get("PHOTO_FIVE_NO_REEXEC") != "1"):
+        print(f"cv2 missing in {sys.executable}; re-exec into "
+              f"{venv_py}", flush=True)
+        os.execv(venv_py, [venv_py, os.path.abspath(__file__)]
+                 + sys.argv[1:])
+    return ("WARNING cv2 unavailable: composition/face gates will "
+            "report inapplicable/skipped -> needs_review")
+
+
+if __name__ == "__main__":
+    _env_note = _ensure_cv2_env()
+    if "--check-env" in sys.argv:
+        print(_env_note)
+        print("provider default:",
+              os.environ.get("PHOTO_FIVE_PROVIDER", "agnes"))
+        sys.exit(0 if _cv2_available() else 3)
+    print(_env_note)
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
+    print(f"photo-five on http://127.0.0.1:{port} "
+          f"provider={os.environ.get('PHOTO_FIVE_PROVIDER', 'agnes(default)') }")
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
