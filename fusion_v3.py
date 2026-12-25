@@ -107,9 +107,7 @@ LOCK = (
     "everyday Chinese casual clothing. Every person's face is turned "
     "away from the camera, bowed, in side profile or softly blurred; "
     "nobody looks at the camera and no front face is clearly visible. "
-    "Extra background people may appear small and softly blurred when "
-    "the shot calls for a group, placed only where people could "
-    "naturally stand or walk in this scene. "
+    "People pool rotates woman/parent-child/two/small group/item-only; back-view man near at most ONE of five. "
 )
 # Error classes absorbed from every base image tried so far
 # (owner seq1303/1305: fix the software once, never hand-fix outputs
@@ -129,18 +127,16 @@ LOCK = (
 HARD_RULES = (
     "HARD RULES: "
     # seq1491: original people cleared first, new people mid/far only
-    "(0) Original people: FIRST remove every original person "
-    "completely, rebuild the background behind them, no residual "
-    "face/body/clothes/shadow; THEN any new people only at "
-    "mid/far distance, never foreground or closest to camera, "
-    "height <=35% of frame. "
+    "(0) FIRST remove every original person AND animal completely "
+    "(no residual body/clothes/shadow); animal shots replace with a "
+    "clearly different species/colour/pose/place, never same animal. "
+    "People per slot pool, mid/far distance 15-35% height, "
+    "feet on dry solid ground, never on/in water. "
     # support physics (thermos straddling pipe/rim, floating props)
     "(1) Support: added person/item FULL base/feet flat on a wide "
     "flat support surface, leaning on "
     "a solid wall/fixture, hanging from existing hook/fixture, "
-    "or held whole-hand in a people shot; never straddling "
-    "thin pipe, spout, tap, railing, curved rim, narrow ledge, "
-    "step edge, sign or plant; never floating/sinking; contact "
+    "or held whole-hand in a people shot; never straddling thin pipe/spout/tap/railing/curved rim/ledge/step/sign/plant; no floating;contact "
     "shadow, correct occlusion order. No natural empty support: "
     "add nothing, never invent foreground ground to make room. "
     # hand/object glue
@@ -196,13 +192,11 @@ KEEP = LOCK  # back-compat alias
 # adds people -- group / item-only / person / item-only / couple;
 # positions mutually exclusive, seq1279/1285 obvious at thumbnail).
 SHOTS = [
-    ('morning_clear_group',
+    ('morning_far_left_one',
      'Weather/light: CLEAR morning, strong diagonal sun patches, crisp shadows, blue sky with a few soft white '
      'clouds if sky is visible, neutral daylight, soft morning sun from '
      'the left, cool clean light, soft short shadows, no orange tint. '
-     'People, CENTER midground zone: a small group of young Chinese visitors together where people would '
-     'naturally gather in this scene, seen from behind, one raising a phone to photograph the scene, the '
-     'others looking around and chatting; a couple more people small and softly blurred further back. '
+     'ONE young Chinese woman, FAR LEFT zone, small (15-20% frame height), strong side profile walking left-to-right on dry ground. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright center foreground, or none if no natural support.'),
     ('overcast_item_only',
@@ -218,9 +212,7 @@ SHOTS = [
     ('golden_dusk_phone',
      'Weather/light: GOLDEN hour, WHOLE frame warm orange-gold incl. background, warm orange-pink sunset sky if '
      'visible, warm backlight, long soft shadows toward the camera, rim light on edges and hair. '
-     'People, LEFT midground zone (not foreground): a young Chinese man on the left side seen from behind at a three-quarter angle, '
-     'head bowed looking at his phone held with a clear visible grip; behind him three people stand '
-     'together small and softly blurred, one pointing at something in the scene. '
+     'Parent-child pair, NEAR RIGHT zone (adult 30-35% frame height, never foreground), strong side profile facing left, dry-ground landing. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright left foreground catching warm light, or none if no support.'),
     ('after_rain_item_only',
@@ -237,13 +229,11 @@ SHOTS = [
      'and water reflection; never a bright saturated open umbrella, never balanced on a rim/pipe/ledge; '
      'no empty support: add nothing, never zoom out or invent foreground ground; wet surfaces alone '
      'differentiate the shot.'),
-    ('blue_hour_couple',
+    ('blue_hour_center_left_one',
      'Weather/light: BLUE hour, deep blue whole frame, foliage darkened with it, warm light glow, deep blue twilight '
      'sky if visible with a faint warm band at the horizon, any lights already present in the scene switched '
      'on with warm glow, cool blue ambient light, soft long shadows fading. '
-     'People, LEFT-CENTER midground zone (not foreground): a young Chinese man in a hoodie seen from behind at a three-quarter angle '
-     'turning his head away from the camera, hands in pockets; a young couple walks away together small '
-     'in the right background, slightly blurred. '
+     'Two young Chinese visitors, CENTER-LEFT midground (22-28% frame height), strong side profiles walking together, dry-ground landing. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright left-center foreground under warm light, or none if no support.'),
 ]
