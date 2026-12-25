@@ -368,7 +368,7 @@ class FusionJob:
         # Default Agnes; ModelScope only when explicitly chosen or
         # as last-resort fallback, never default (owner 2026-12-25).
         _labels = {
-            "agnes": "Agnes agnes-image-2.1-flash（默认主引擎，免费五张并发；Cloudflare兜底，魔搭仅最后兜底）",
+            "agnes": "Agnes agnes-image-2.5-flash（默认主引擎，免费五张并发；Cloudflare兜底，魔搭仅最后兜底）",
             "cloudflare": "Cloudflare FLUX.2 klein（PHOTO_FIVE_PROVIDER 指定；Agnes/魔搭兜底）",
             "modelscope": "ModelScope（PHOTO_FIVE_PROVIDER 指定，慢速精出；不作默认）",
             "mock": "Mock 合成（离线自测，非 AI 生成）",

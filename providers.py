@@ -1,7 +1,7 @@
 """Provider adapters for photo-five.
 
 Default free channel (owner 2026-12-25, ModelScope too slow, never
-default/preferred): Agnes agnes-image-2.1-flash img2img, ~20-30s/image
+default/preferred): Agnes agnes-image-2.5-flash img2img, ~20-30s/image
 concurrent. Cloudflare klein is first fallback; ModelScope
 Qwen-Image-Edit-2511 (~55s+, queued) is last-resort fallback only.
 Keys come from environment variables only, never from files in this repo.
@@ -482,7 +482,7 @@ class OVHProvider:
 
 
 class AgnesProvider:
-    """Agnes AI agnes-image-2.1-flash img2img (Sapiens AI). Official
+    """Agnes AI agnes-image-2.5-flash img2img (Sapiens AI). Official
     pricing page / docs (checked 2026-12-25): image model $0, no card,
     ~30 RPM free tier. Same endpoint for txt2img and img2img:
     POST /v1/images/generations, input images in extra_body.image
@@ -512,7 +512,7 @@ class AgnesProvider:
 
     def __init__(self, timeout=300):
         self.timeout = timeout
-        self.model = "agnes-image-2.1-flash"
+        self.model = "agnes-image-2.5-flash"
         env = dict(os.environ)
         envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             ".env")
