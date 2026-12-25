@@ -30,6 +30,7 @@ PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <style>body{font-family:system-ui;margin:24px;background:#111;color:#eee}
 #drop{border:2px dashed #666;border-radius:12px;padding:36px;text-align:center;cursor:pointer}
 #drop.over{border-color:#4da3ff;background:#1a2433}
+body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;margin-top:18px}
 .card{background:#1c1c1c;border-radius:10px;padding:10px;min-height:180px}
 .card img{width:100%;border-radius:6px}
@@ -43,25 +44,49 @@ PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <label><input type=radio name=mode value=multi> 多机位（换左右/远近/天气，底图只作地点参考）</label></p>
 <p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
 <p id=modeTip></p><p id=cleanWarn style="color:#fc9"></p>
-<div id=drop>拖图到这里，或点击选择底图<input type=file id=file accept="image/*" hidden></div>
+<div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
 <p><button id=zip disabled>打包下载五张 (zip)</button> <span class=st id=info></span></p>
 <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
 <script>
-let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const drop=document.getElementById('drop'),file=document.getElementById('file');
-drop.onclick=()=>file.click();
-drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};
-drop.ondragleave=()=>drop.classList.remove('over');
-drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload(e.dataTransfer.files[0])};
-file.onchange=()=>upload(file.files[0]);
-async function upload(f){if(!f)return;lastFile=f;
- document.getElementById('info').textContent='上传中…';
- const mode=document.querySelector('input[name=mode]:checked').value;
- const r=await fetch('/api/jobs?mode='+mode,{method:'POST',body:await f.arrayBuffer(),
-   headers:{'Content-Type':f.type||'application/octet-stream'}});
- const j=await r.json(); jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 模式:'+(mode==='locked'?'锁构图':'多机位'); document.getElementById('info').textContent=baseInfo; document.getElementById('modeTip').textContent='';
- render(j); clearInterval(timer); timer=setInterval(poll,2000);}
-async function poll(){const r=await fetch('/api/jobs/'+jobId);const j=await r.json();render(j);
+let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const drop=document.getElementById('drop'),file=document.getElementById('file'),info=document.getElementById('info');
+drop.onclick=()=>{file.value='';file.click();};
+// Whole page is the drop target (owner seq1560/1561): after the first
+// five render, the grid fills the page and dropping outside the small
+// dashed box used to do nothing. Any drop anywhere starts a new round.
+function setOver(on){drop.classList.toggle('over',on);document.body.classList.toggle('over',on);}
+window.addEventListener('dragenter',e=>{e.preventDefault();dragDepth++;setOver(true);});
+window.addEventListener('dragover',e=>{e.preventDefault();if(e.dataTransfer)e.dataTransfer.dropEffect='copy';setOver(true);});
+window.addEventListener('dragleave',e=>{e.preventDefault();if(--dragDepth<=0){dragDepth=0;setOver(false);}});
+document.addEventListener('dragstart',()=>{internalDrag=true;});
+document.addEventListener('dragend',()=>{internalDrag=false;dragDepth=0;setOver(false);});
+window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;setOver(false);if(internalDrag){internalDrag=false;return;}
+ const fs=e.dataTransfer?[...e.dataTransfer.files]:[];
+ if(!fs.length&&e.dataTransfer)for(const it of e.dataTransfer.items||[]){const g=it.kind==='file'?it.getAsFile():null;if(g)fs.push(g);}
+ const f=fs.find(x=>!x.type||x.type.startsWith('image/'))||fs[0];
+ if(f)upload(f);else info.textContent='没识别到图片文件，再拖一次底图进来';});
+file.onchange=()=>{const f=file.files[0];file.value='';upload(f);};
+document.addEventListener('paste',e=>{const f=[...(e.clipboardData?e.clipboardData.files:[])].find(x=>x.type.startsWith('image/'));if(f)upload(f);});
+async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
+ // Immediate visible reaction + drop the old round at once, so a
+ // second base image never looks ignored and stale polls cannot
+ // repaint the previous five over the new round.
+ clearInterval(timer);jobId=null;lastJob=null;document.getElementById('zip').disabled=true;
+ document.getElementById('cleanWarn').textContent='';document.getElementById('modeTip').textContent='';
+ info.textContent='已识别新底图「'+(f.name||'粘贴的图片')+'」，正在生成五张…';
+ document.getElementById('grid').innerHTML=[1,2,3,4,5].map(n=>'<div class=card><div class=st>#'+n+' · 生成中…</div></div>').join('');
+ window.scrollTo({top:0,behavior:'smooth'});
+ try{
+  const mode=document.querySelector('input[name=mode]:checked').value;
+  const r=await fetch('/api/jobs?mode='+mode,{method:'POST',body:await f.arrayBuffer(),
+    headers:{'Content-Type':f.type||'application/octet-stream'}});
+  const j=await r.json();
+  if(seq!==uploadSeq)return;
+  if(!r.ok||!j.job_id)throw new Error(j.error||('HTTP '+r.status));
+  jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
+  render(j); timer=setInterval(poll,2000);poll();
+ }catch(err){if(seq===uploadSeq)info.textContent='这张底图没启动成功：'+err.message+'，再拖一次即可';}}
+async function poll(){const id=jobId;if(!id)return;const r=await fetch('/api/jobs/'+id);const j=await r.json();if(id!==jobId)return;render(j);
  if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review'].includes(s.status))){clearInterval(timer);
   document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}}
 function render(j){lastJob=j;document.getElementById('zip').disabled=!j.slots.some(s=>['done','needs_review'].includes(s.status));document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
@@ -124,6 +149,7 @@ from error_rules import (MANUAL_CHECKLIST as _MANUAL,
                          detect_face_boxes as _detect_faces)
 from hedge import HedgeBudget, run_hedged
 import shots_v4 as _v4
+import scene_check as _scene
 
 
 
@@ -409,6 +435,9 @@ class FusionJob:
         self.orig = self.base.copy()
         self._cleaned = False
         self.meta["base_size"] = list(self.base.size)
+        self.meta["scene_checklist"] = _scene.analyze(self.base)
+        for _i, _spec in enumerate(_scene.SLOT_SPEC):
+            self.meta["slots"][_i]["subject_spec"] = _spec
         self._persist_meta()
 
     def _propagate_clean_base_review(self):
@@ -539,7 +568,7 @@ class FusionJob:
                   "composition, light and colours exactly as-is. "
                   "Add nobody and nothing new.")
         try:
-            img = _AG(timeout=300).edit(self.base, prompt).convert("RGB")
+            img = _AG(timeout=180).edit(self.base, prompt).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
             self.base = img
             # Post-clean local re-verify (Cue seq1524): a returned
@@ -567,7 +596,8 @@ class FusionJob:
         self._persist_meta()
 
     def _prompt(self, shot):
-        return (_v3.KEEP if self.mode == "locked" else _v4.COMMON) + shot
+        note = _scene.prompt_note(self.meta.get("scene_checklist") or {})
+        return (_v3.KEEP if self.mode == "locked" else _v4.COMMON) + shot + note
 
     def _locked_weather(self, shot):
         """Whole-frame weather+people edit; internal locked-band diff."""
@@ -599,7 +629,7 @@ class FusionJob:
         trapezoid of the base image, which is exactly the pasted-on
         look the owner ruled out and wrong for other scene types.
         Whole-frame fusion only."""
-        return _AG(timeout=300).edit(self.base, self._prompt(shot), slot=slot)
+        return _AG(timeout=180).edit(self.base, self._prompt(shot), slot=slot)
 
     def _provider_edit(self, name, shot, slot=0):
         """One engine call. Only Agnes is hedged (60s; ~30s measured).
