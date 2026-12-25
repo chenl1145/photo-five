@@ -43,8 +43,9 @@ COMMON = (
     "phone-photo grain and color. Any sign text visible and in focus "
     "must match the reference exactly, never garbled; text may naturally "
     "be cropped, angled or softly out of focus depending on the shot. "
-    "Extra background people may appear small and softly blurred when "
-    "the shot calls for a group, only where people could naturally be. "
+    "People pool rotates woman/parent-child/two/small group/item-only, back-view man near at most ONE; feet on "
+    "dry solid ground, never on/in water; original animals removed or "
+    "replaced by a clearly different species/colour/pose/place. "
     "No watermark, no pasted-on look. "
 ) + HARD_RULES + (
     # Multi-appropriate form of seq1395 classes (Pickle seq1403):
@@ -67,8 +68,8 @@ SHOTS = [
      "SHOT 1, wide establishing photo: photographer stepped back and to "
      "the front-left, the whole scene in frame at a slight angle, clear "
      "blue morning sky with a few white clouds if sky is visible, crisp "
-     "side-back sunlight. A young man with a backpack, seen from behind "
-     "at a distance occupying only about 20% of frame height, walks "
+     "side-back sunlight. ONE young woman with backpack, FAR LEFT, strong side profile, "
+     "about 18% of frame height, walks "
      "naturally through the scene, long morning shadow."),
     ("2_medium_overcast_right45",
      "SHOT 2, medium shot from the right side at a 45-degree angle: "
@@ -81,9 +82,8 @@ SHOTS = [
      "ground to place it."),
     ("3_close_low_golden",
      "SHOT 3, close low-angle shot: phone held low looking slightly up, "
-     "golden-hour warm backlight with gentle lens flare. A young man in "
-     "a hoodie seen from behind close to the camera, occupying about "
-     "70% of frame height, turning his head away from the camera toward "
+     "golden-hour warm backlight with gentle lens flare. Parent-child pair, NEAR RIGHT, strong side profile, "
+     "about 35% of frame height, facing left toward "
      "the scene, the background softly blurred, warm rim light on his "
      "shoulders, long shadow stretching toward the camera."),
     ("4_frame_left_early",
@@ -97,9 +97,8 @@ SHOTS = [
      "SHOT 5, medium-close tracking shot from the front-right at blue "
      "hour just after sunset: deep blue twilight sky if visible, any "
      "lights present in the scene glowing warm, phone night-photo look "
-     "with slight grain and warm-cool color contrast. A young man seen "
-     "from behind at a three-quarter angle mid-stride walking through "
-     "the scene, occupying about 50% of frame height, face turned away, "
+     "with slight grain and warm-cool color contrast. Two visitors, CENTER-LEFT, strong side profile mid-stride, "
+     "about 25% of frame height, face in profile, "
      "warm light spilling on his jacket, soft evening shadow."),
 ]
 
