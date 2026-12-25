@@ -220,7 +220,7 @@ def _is_429(exc):
 # retry (Pickle seq1453: 429 -> brief backoff retry, only then
 # degrade to Cloudflare low-res fallback).
 AGNES_429_BACKOFF_S = float(os.environ.get(
-    "PHOTO_FIVE_429_BACKOFF_S", "8"))
+    "PHOTO_FIVE_429_BACKOFF_S", "2"))
 
 
 # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
@@ -401,7 +401,7 @@ class FusionJob:
                 f"unknown PHOTO_FIVE_PROVIDER={_want!r}, using agnes")
         self.base = None
         self.shots = shots
-        self.hedge_budget = HedgeBudget(max_hedges=2)  # per batch
+        self.hedge_budget = HedgeBudget(max_hedges=5)  # every slot may truncate its tail once  # per batch
 
     def _persist_meta(self):
         """Atomically persist meta.json in the job dir (seq1457
@@ -490,16 +490,41 @@ class FusionJob:
         if getattr(self, "_cleaned", False) or self.provider_name == "mock":
             return
         self._cleaned = True
+        # Parallel pre-checks: face + human-seg (first load ~12s)
+        # + DETR (~4s) used to run serially before slot1 started.
+        _pre = {}
+        def _bg(name, fn):
+            try:
+                _pre[name] = fn(self.base)
+            except Exception:
+                _pre[name] = None
+        # DETR first (~4s): 0 persons skips clean in every
+        # branch below, so the ~12s human-seg never runs on
+        # empty bases. Only DETR>=1/unavailable pays for seg.
+        _detr_first = _detr_person_count(self.base)
+        if _detr_first == 0:
+            self.meta["original_persons_detr"] = 0
+            self.meta["clean_base"] = "DETR 0 persons, no clean"
+            self.meta["clean_base_needs_review"] = False
+            self._persist_meta()
+            return
+        _pre["detr"] = _detr_first
+        _ths = [threading.Thread(target=_bg, args=("frac", _human_seg_fraction), daemon=True)]
+        for _t in _ths:
+            _t.start()
         try:
             boxes = _detect_faces(self.base)
         except Exception:
             boxes = []
-        frac = _human_seg_fraction(self.base)
+        for _t in _ths:
+            _t.join()
+        frac = _pre.get("frac")
+        _detr_cached = _pre.get("detr")
         self.meta["original_faces"] = len(boxes)
         self.meta["human_seg_fraction"] = (
             None if frac is None else round(frac, 4))
         if not boxes and frac is None:
-            detr = _detr_person_count(self.base)
+            detr = _detr_cached
             self.meta["original_persons_detr"] = detr
             if detr == 0:
                 self.meta["clean_base"] = (
@@ -519,7 +544,7 @@ class FusionJob:
             # DETR arbitrates: >=1 person -> clean anyway;
             # 0 -> confirmed empty; unavailable with seg above
             # the floor -> needs_review, not a silent pass.
-            detr = _detr_person_count(self.base)
+            detr = _detr_cached
             self.meta["original_persons_detr"] = detr
             if detr == 0:
                 self.meta["clean_base"] = (
@@ -551,7 +576,7 @@ class FusionJob:
         # confirms real people (back/side included, crowd=45,
         # 7 empty=0) before burning a clean call / deleting a
         # subject. DETR unavailable -> conservative: clean anyway.
-        detr = _detr_person_count(self.base)
+        detr = _detr_cached
         self.meta["original_persons_detr"] = detr
         if detr == 0:
             self.meta["clean_base"] = (
@@ -568,7 +593,7 @@ class FusionJob:
                   "composition, light and colours exactly as-is. "
                   "Add nobody and nothing new.")
         try:
-            img = _AG(timeout=180).edit(self.base, prompt).convert("RGB")
+            img = _AG(timeout=75).edit(self.base, prompt).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
             self.base = img
             # Post-clean local re-verify (Cue seq1524): a returned
@@ -629,7 +654,7 @@ class FusionJob:
         trapezoid of the base image, which is exactly the pasted-on
         look the owner ruled out and wrong for other scene types.
         Whole-frame fusion only."""
-        return _AG(timeout=180).edit(self.base, self._prompt(shot), slot=slot)
+        return _AG(timeout=75).edit(self.base, self._prompt(shot), slot=slot)
 
     def _provider_edit(self, name, shot, slot=0):
         """One engine call. Only Agnes is hedged (60s; ~30s measured).
@@ -638,8 +663,14 @@ class FusionJob:
         (Pickle seq1334) -- fallbacks and explicit ModelScope /
         Cloudflare / mock run direct, never hedged."""
         if name == "agnes":
-            return run_hedged(lambda: self._agnes_plain(shot, slot),
-                              60.0, self.hedge_budget)
+            _attempt = [0]
+            def _call():
+                _attempt[0] += 1
+                # Hedge duplicate goes to the NEXT key (slot+1),
+                # not the same busy key/semaphore as the original.
+                return self._agnes_plain(
+                    shot, slot + _attempt[0] - 1)
+            return run_hedged(_call, 40.0, self.hedge_budget, max_wait=150.0)
         if name == "cloudflare":
             return _CF().edit(self.base, self._prompt(shot))
         if name == "modelscope":
@@ -715,8 +746,11 @@ class FusionJob:
         if self.provider_name == "mock":
             chain = ["mock"]
         else:
+            # ModelScope excluded from the auto chain (owner
+            # 2026-12-25: too slow; a 112-347s fallback is why
+            # groups felt stuck). Explicit provider still works.
             chain = [self.provider_name] + [
-                n for n in ("agnes", "cloudflare", "modelscope")
+                n for n in ("agnes", "cloudflare")
                 if n != self.provider_name]
         failures = []
         for pname in chain:
@@ -1072,9 +1106,10 @@ class FusionJob:
         self._clean_original_people()
         with _TPE(max_workers=5) as ex:
             futs = []
-            for i in range(5):
-                futs.append(ex.submit(self._run_slot, i))
-                time.sleep(1.6)
+            # No stagger: slots map slot%keys (3 keys -> 2+2+1),
+            # per-key semaphore caps concurrency. The old 1.6s
+            # stagger added 6.4s before slot5 even started.
+            futs = [ex.submit(self._run_slot, i) for i in range(5)]
             for f in futs:
                 f.result()
         self._apply_gates()  # incl. group_gate_fails recompute
@@ -1339,6 +1374,11 @@ if __name__ == "__main__":
               os.environ.get("PHOTO_FIVE_PROVIDER", "agnes"))
         sys.exit(0 if _cv2_available() else 3)
     print(_env_note)
+    # Warm the human-seg session in background so the first job
+    # does not pay the ~12s model load before generating.
+    threading.Thread(
+        target=lambda: _human_seg_fraction(
+            _Image.new("RGB", (64, 64))), daemon=True).start()
     os.makedirs(JOBS_DIR, exist_ok=True)
     port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
     print(f"photo-five on http://127.0.0.1:{port} "

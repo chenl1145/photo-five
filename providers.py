@@ -548,7 +548,13 @@ class AgnesProvider:
         for off in range(n):
             key = self.keys[(start + off) % n]
             sem = self._sem(key)
-            sem.acquire()
+            # Hedge duplicates must not queue behind a hung call
+            # on a full key: if this key is saturated and others
+            # remain, try the next key immediately.
+            if off < n - 1 and not sem.acquire(timeout=3):
+                continue
+            if off == n - 1:
+                sem.acquire()
             try:
                 return self._edit_key(key, base_img, prompt)
             except ProviderError as e:
@@ -567,10 +573,14 @@ class AgnesProvider:
         ratio = min(ratios, key=lambda r: abs(w / h - r[0] / r[1]))
         body = json.dumps({
             "model": self.model, "prompt": prompt,
-            "size": "2K", "ratio": f"{ratio[0]}:{ratio[1]}",
+            # 1K ~17s vs 2K ~27s measured 2026-12-25; small
+            # bases gain nothing from 2K output.
+            "size": ("1K" if max(w, h) <= 1400 else "2K"),
+            "ratio": f"{ratio[0]}:{ratio[1]}",
             "extra_body": {"image": [_img_to_data_uri(base_img)]},
         }).encode()
         last = None
+        _t0 = time.time()
         for base in self.bases:
             req = urllib.request.Request(
                 base + "/images/generations", data=body, method="POST",
@@ -586,17 +596,25 @@ class AgnesProvider:
                                      status=e.code,
                                      retryable=e.code in (429, 500, 502,
                                                           503, 504))
-                if e.code in (400, 401, 403):
-                    raise last
+                if e.code in (400, 401, 403, 429):
+                    raise last  # 429: pool rotates key at once, no .cn retry on same key
             except Exception as e:
                 last = ProviderError(f"Agnes network: {e}", retryable=True)
+                # Long-tail truncation (owner video 2026-12-25:
+                # slot running 253s): a hung .com attempt must
+                # NOT then burn another full timeout on .cn.
+                # Only quick connection failures try base 2;
+                # slow failures raise so hedge/pool redraws on
+                # another key.
+                if time.time() - _t0 > 25:
+                    raise last
         else:
             raise last or ProviderError("Agnes unreachable")
         item = (resp.get("data") or [{}])[0]
         if item.get("b64_json"):
             raw = base64.b64decode(item["b64_json"])
         elif item.get("url"):
-            with urllib.request.urlopen(item["url"], timeout=120) as rr:
+            with urllib.request.urlopen(item["url"], timeout=30) as rr:
                 raw = rr.read(32 * 1024 * 1024)
         else:
             raise ProviderError(f"Agnes no image: {str(resp)[:300]}")
