@@ -132,6 +132,7 @@ async function upload(f){if(!f)return;
 async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
  try{const r=await fetch('/api/jobs/'+id);const j=await r.json().catch(()=>({}));
   if(id!==jobId||seq!==pollSeq)return;
+  if(r.status===404){clearInterval(timer);jobId=null;try{localStorage.removeItem('pfJobId');}catch(e){}info.textContent='旧任务已不存在（软件重启过），拖一张底图开始';return;}
   if(!r.ok)throw new Error('HTTP '+r.status+' '+(j.error||''));
   render(j);
   if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review','cancelled'].includes(s.status))){clearInterval(timer);
@@ -584,7 +585,9 @@ def _race_first(fns, max_wait=45.0, delays=None, cancel_event=None):
 # stream judged env 7/7 (previous combo 6/7), median 14.7s,
 # cap ~21s; the same call WITHOUT the thinking extra is the
 # fast variant (~5.6s, no reasoning_content). Design: t0 dual
-# fire thinking + fast on DIFFERENT keys. Thinking valid within
+# .34 owner: thinking ONLY -- fast no longer dual-fires, it
+# is a delayed fallback (error -> immediate, hang -> at
+# PLAN_FAST_DELAY_S). Thinking valid within
 # the 22s window always wins. Fast valid first is HELD, not used
 # at once: wait for thinking until the soft deadline (20s from
 # t0 -- median is 14.7s so most thinking returns well before
@@ -599,9 +602,22 @@ def _race_first(fns, max_wait=45.0, delays=None, cancel_event=None):
 # fires at +6s if nothing valid yet. agnes-2.5-flash stays as
 # that delayed backup ONLY: older generation, retirement risk
 # (may be withdrawn / degraded without notice), never primary.
-PLAN_WAIT_S = float(os.environ.get("PHOTO_FIVE_PLAN_WAIT_S", "22"))
-PLAN_THINK_SOFT_S = float(os.environ.get(
-    "PHOTO_FIVE_PLAN_THINK_SOFT_S", "20"))
+def _env_float(name, default, lo, hi):
+    try:
+        return max(lo, min(float(os.environ.get(name, default)), hi))
+    except Exception:
+        return float(default)
+
+
+PLAN_WAIT_S = _env_float("PHOTO_FIVE_PLAN_WAIT_S", 26, 8, 60)
+PLAN_THINK_SOFT_S = _env_float(
+    "PHOTO_FIVE_PLAN_THINK_SOFT_S", 21, 4, 58)
+# .34 owner: thinking only. Fast is NOT dual-fired; it fires
+# only if thinking errored (immediately) or produced nothing
+# by this delay (hang), leaving room for its ~5.6s call plus
+# the 2s thinking grace inside the 26s window.
+PLAN_FAST_DELAY_S = _env_float(
+    "PHOTO_FIVE_PLAN_FAST_DELAY_S", 17, 4, 50)
 PLAN_MODELS = [m.strip() for m in os.environ.get(
     "PHOTO_FIVE_PLAN_MODELS",
     "agnes-3.0-flash,agnes-2.5-flash").split(",") if m.strip()]
@@ -640,7 +656,11 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
     results = {}   # prio -> (t_arrival, result, label)
     errors = []
     done = set()   # route indexes finished (ok or error)
-    primary = [i for i, r in enumerate(routes) if r["prio"] < 2]
+    # .34 (Pickle seq1834): delayed routes are not primary --
+    # a delay=10 alt-base route must not make the backup wait
+    # out its delay after both t0 primaries already errored.
+    primary = [i for i, r in enumerate(routes)
+               if r["prio"] < 2 and not r.get("delay")]
 
     def _w(i, fn):
         try:
@@ -665,8 +685,10 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
                     done.add(i)
                     cond.notify_all()
                     return
-                if primary and all(j in done for j in primary):
-                    break  # both primaries errored: fire now
+                lower = [j for j, r in enumerate(routes)
+                         if r["prio"] < routes[i]["prio"]]
+                if lower and all(j in done for j in lower):
+                    break  # every better route errored: fire now
             if cancel_event is not None and cancel_event.is_set():
                 with cond:
                     done.add(i)
@@ -1037,6 +1059,23 @@ def _clamp_scale(v):
     return f"{lo}-{hi}%"
 
 
+_SURFACE_BAN = ("water", "river", "lake", "lotus", "pond",
+                "stairs", "staircase", "roof", "railing",
+                "水面", "河面", "湖面", "荷叶", "莲叶", "楼梯",
+                "屋顶", "栏杆")
+
+
+def _safe_surface(surface, element):
+    """Planner free-text surface must not smuggle a forbidden
+    support (river water / invented stairs) into the placement
+    lock (.34 audit). Fall back to the verified element."""
+    txt = " ".join(str(surface or element).split())[:90]
+    low = txt.lower()
+    if any(b in low for b in _SURFACE_BAN):
+        return element
+    return txt
+
+
 def _validate_plan(raw):
     """Structured judgement or None (.25 physical placement).
     Structural damage -> None (race backup may win); a single
@@ -1074,19 +1113,26 @@ def _validate_plan(raw):
         # Zone must be an EXISTING element, not invented, not a
         # banned surface type, not also a forbid zone.
         if (not element or element not in elements
+                or any(b in element.lower() for b in _SURFACE_BAN)
                 or stype not in _STAND_TYPES
                 or element in forbid_elements
                 or "新增" in element or "新建" in element):
             continue
-        actions = [a for a in (z.get("actions") or [])
+        _acts = z.get("actions") or []
+        if isinstance(_acts, str):
+            _acts = [_acts]
+        actions = [a for a in _acts
                    if a in _STAND_ACTIONS] or ["stand"]
         try:
             capacity = max(1, min(int(z.get("capacity", 1)), 4))
         except Exception:
             capacity = 1
         zid = str(z.get("id") or f"z{len(zones) + 1}")[:12]
-        if zid in zones:
-            zid = f"z{len(zones) + 1}"
+        if zid in zones:  # .34: remap must not re-collide
+            _n = len(zones) + 1
+            while f"z{_n}" in zones:
+                _n += 1
+            zid = f"z{_n}"
         try:
             _fl = z.get("floor", 1)
             if isinstance(_fl, bool):
@@ -1099,8 +1145,7 @@ def _validate_plan(raw):
             "floor": floor,
             "anchors": " ".join(str(z.get("anchors") or "")
                                 .split())[:120],
-            "surface": " ".join(str(z.get("surface") or element)
-                                .split())[:90],
+            "surface": _safe_surface(z.get("surface"), element),
             "position": " ".join(str(z.get("position") or "mid")
                                  .split())[:30],
             "actions": actions, "capacity": capacity,
@@ -1119,7 +1164,8 @@ def _validate_plan(raw):
             zip(slots, raw["placements"])):
         s = " ".join(str(s_raw).split())[:420]
         if len(s) < 30:
-            return None
+            s = (_SAFE_LIGHTS_INDOOR if env == "indoor"
+                 else _SAFE_LIGHTS)[i]
         if env == "indoor":
             s = _scrub_indoor(s)
         s = _scrub_remove(s)
@@ -1217,7 +1263,16 @@ def _validate_plan(raw):
                 "position": None, "scale": None})
         clean_slots.append(s + lock)
     if len(set(clean_slots)) < 5:
-        return None
+        # Duplicate sentences: replace dupes with safe lights
+        # variants instead of discarding the whole plan (.34).
+        _seen = set()
+        for _i, _s in enumerate(clean_slots):
+            if _s in _seen:
+                clean_slots[_i] = (
+                    _SAFE_LIGHTS_INDOOR if env == "indoor"
+                    else _SAFE_LIGHTS)[_i] + clean_slots[_i][
+                        clean_slots[_i].find(" Placement lock"):]
+            _seen.add(clean_slots[_i])
     return {
         "env": env,
         "scene": str(raw.get("scene", ""))[:40],
@@ -1226,7 +1281,8 @@ def _validate_plan(raw):
         "stand_zones": list(zones.values()),
         "forbid_zones": forbid_zones,
         "placements": placements,
-        "add_ok": _plan_clean_list(raw.get("add_ok"), 5),
+        "add_ok": _plan_clean_list(raw.get("add_ok"), 5,
+                                  ban=_SURFACE_BAN),
         "remove_ok": _plan_clean_list(
             raw.get("remove_ok"), 4,
             ban=_REMOVE_BAN + tuple(
@@ -1304,9 +1360,15 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
             if time.monotonic() > deadline:
                 raise TimeoutError("vision stream timeout")
             line = raw.decode("utf-8", "replace").strip()
-            if not line:
-                continue
+            if not line or line.startswith(":"):
+                continue  # blank / SSE comment heartbeat
             if not line.startswith("data:"):
+                # SSE field lines (event:/id:/retry:) are not
+                # content; anything else may be a plain-JSON
+                # body from an endpoint ignoring stream=true.
+                if line.split(":", 1)[0] in ("event", "id",
+                                             "retry"):
+                    continue
                 plain.append(line)
                 continue
             data = line[5:].strip()
@@ -1316,12 +1378,31 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
                 d = json.loads(data)
             except Exception:
                 continue
-            choice = (d.get("choices") or [{}])[0]
+            if not isinstance(d, dict):
+                continue
+            if d.get("error"):
+                # In-stream error frame (429/quota/auth after
+                # HTTP 200): surface it so fallback routes and
+                # 429 handling see a real failure, not "no
+                # content" after the full window.
+                err = d["error"]
+                msg = err.get("message") if isinstance(
+                    err, dict) else str(err)
+                raise ValueError(
+                    f"vision stream error: {msg}"[:200])
+            choices = d.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
             delta = choice.get("delta") or {}
             text = delta.get("content")
             if not text:
                 text = (choice.get("message") or {}).get(
                     "content")
+            if isinstance(text, list):  # content-parts form
+                text = "".join(
+                    p.get("text", "") for p in text
+                    if isinstance(p, dict))
             if text:
                 parts.append(text)
             # reasoning_content deliberately ignored (.33)
@@ -1329,6 +1410,11 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
         return "".join(parts)
     if plain:  # endpoint ignored stream=true, answered JSON
         d = json.loads("".join(plain))
+        if isinstance(d, dict) and d.get("error"):
+            err = d["error"]
+            msg = err.get("message") if isinstance(
+                err, dict) else str(err)
+            raise ValueError(f"vision error: {msg}"[:200])
         return d["choices"][0]["message"]["content"]
     raise ValueError("vision stream: no content")
 
@@ -1357,9 +1443,11 @@ def _plan_call(img, model, key, base, timeout, extra=None):
 # in-slot parallel with sibling generation (semaphore 3) and
 # inside the auto-redraw budget, so the held-fast rule caps
 # the typical tail at the soft deadline, not the full window.
-REVIEW_WAIT_S = float(os.environ.get("PHOTO_FIVE_REVIEW_WAIT_S", "22"))
-REVIEW_THINK_SOFT_S = float(os.environ.get(
-    "PHOTO_FIVE_REVIEW_THINK_SOFT_S", "16"))
+REVIEW_WAIT_S = _env_float("PHOTO_FIVE_REVIEW_WAIT_S", 24, 8, 60)
+REVIEW_THINK_SOFT_S = _env_float(
+    "PHOTO_FIVE_REVIEW_THINK_SOFT_S", 18, 4, 58)
+REVIEW_FAST_DELAY_S = _env_float(
+    "PHOTO_FIVE_REVIEW_FAST_DELAY_S", 15, 4, 50)
 REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
@@ -1501,8 +1589,9 @@ def _review_parse_text(txt):
 
 
 def _plan_scene(img, timeout=None, cancel_event=None):
-    """Judge race (.33): t0 dual fire agnes-3.0-flash thinking
-    + fast (no thinking extra) on different keys, .cn first
+    """Judge (.34): t0 thinking only; fast (no thinking
+    extra, different key) fires only on thinking error or
+    hang past PLAN_FAST_DELAY_S, .cn first
     (owner network: .cn通, .com/relay不通, measured
     2026-12-26; relay skipped, it forwards image gen only).
     Thinking valid in-window wins; fast held to the soft
@@ -1543,18 +1632,23 @@ def _plan_scene(img, timeout=None, cancel_event=None):
                    _judge_extra(model)),
          "prio": 0, "delay": 0.0, "label": "thinking"},
         {"fn": _mk(model, keys[1 % len(keys)], bases[0], None),
-         "prio": 1, "delay": 0.0, "label": "fast"},
+         "prio": 1, "delay": PLAN_FAST_DELAY_S
+         * timeout / PLAN_WAIT_S if PLAN_WAIT_S else timeout,
+         "label": "fast"},
     ]
     if len(PLAN_MODELS) > 1:
         routes.append(
             {"fn": _mk(PLAN_MODELS[1],
                        keys[2 % len(keys)], bases[0], None),
-             "prio": 2, "delay": 6.0,
+             "prio": 2, "delay": 19.0 * timeout / PLAN_WAIT_S
+             if PLAN_WAIT_S else timeout,
              "label": "backup-" + PLAN_MODELS[1]})
     if len(bases) > 1:
         routes.append(
             {"fn": _mk(model, keys[0], bases[1], None),
-             "prio": 1, "delay": 10.0, "label": "fast-alt-base"})
+             "prio": 2, "delay": 19.0 * timeout / PLAN_WAIT_S
+             if PLAN_WAIT_S else timeout,
+             "label": "fast-alt-base"})
     soft = PLAN_THINK_SOFT_S * timeout / PLAN_WAIT_S \
         if PLAN_WAIT_S else timeout
     try:
@@ -1768,12 +1862,14 @@ class FusionJob:
             img = _bg
         else:
             img = _im.convert("RGB")
-        img.save(os.path.join(self.dir, "orig.png"))
+        img.save(os.path.join(self.dir, "orig.jpg"),
+                 quality=88)  # .34: was full-size PNG, slow+disk
         w, h = img.size
         scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
         # is 1K-capped and uploads <=1024, a 2400px working base
         # only taxed resize/gate CPU per slot
-        self.base = img.resize((int(w * scale), int(h * scale)),
+        self.base = img.resize((max(1, int(w * scale)),
+                                    max(1, int(h * scale))),
                                _Image.LANCZOS) if scale < 1 else img
         self.orig = self.base.copy()
         self._cleaned = False
@@ -1987,7 +2083,8 @@ class FusionJob:
                 # .16: clean also keys at t0, first wins.
                 img = _race_first(
                     [_clean_call] * _race_agnes_n(),
-                    max_wait=45.0).convert("RGB")
+                    max_wait=45.0,
+                    cancel_event=self.cancel_event).convert("RGB")
             else:
                 img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S,
                                  HedgeBudget(max_hedges=1),
@@ -2155,14 +2252,17 @@ class FusionJob:
                 return {"unverified": "no review endpoint"}
             # Poll cancel while queued (Pickle seq1800): a
             # cancelled job must not wait out the full 10s.
-            _sem_deadline = time.monotonic() + review_wait
+            _sem_deadline = time.monotonic() + review_wait * 2
             while not _REVIEW_SEM.acquire(timeout=0.2):
                 if self.cancel_event.is_set():
                     return {"unverified": "review cancelled"}
                 if time.monotonic() >= _sem_deadline:
                     return {"unverified": "review queue timeout"}
             try:
-                left = review_wait - (time.monotonic() - t0)
+                # .34: window starts at semaphore acquire, queue
+                # time must not eat the thinking budget (slots
+                # 4/5 were systematically unverified).
+                left = review_wait
                 if left <= 1:
                     return {"unverified": "review budget spent"}
                 hint = (plan.get("slots") or [""] * 5)[i][:160] \
@@ -2170,7 +2270,7 @@ class FusionJob:
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
-                # .33 dual fire like planner: thinking (temp 0,
+                # .34 thinking only like planner (temp 0,
                 # 1280, stream) + fast on different keys;
                 # 2.5-flash delayed backup (+8s, retirement
                 # risk) only if nothing valid yet.
@@ -2204,14 +2304,19 @@ class FusionJob:
                      "label": "thinking"},
                     {"fn": _mk(_m, _k[(i + 1) % len(_k)],
                                bases[0], None),
-                     "prio": 1, "delay": 0.0, "label": "fast"},
+                     "prio": 1,
+                     "delay": REVIEW_FAST_DELAY_S * left
+                     / REVIEW_WAIT_S if REVIEW_WAIT_S else left,
+                     "label": "fast"},
                 ]
                 if len(PLAN_MODELS) > 1:
                     routes.append(
                         {"fn": _mk(PLAN_MODELS[1],
                                    _k[(i + 2) % len(_k)],
                                    bases[0], None),
-                         "prio": 2, "delay": 8.0,
+                         "prio": 2,
+                         "delay": 17.0 * left / REVIEW_WAIT_S
+                         if REVIEW_WAIT_S else left,
                          "label": "backup-" + PLAN_MODELS[1]})
                 _soft = REVIEW_THINK_SOFT_S * left / REVIEW_WAIT_S \
                     if REVIEW_WAIT_S else left
@@ -2375,10 +2480,12 @@ class FusionJob:
             def _wait_until(t_abs):
                 with cond:
                     while not results and alive[0] > 0:
+                        if self.cancel_event.is_set():
+                            break
                         left = t_abs - time.monotonic()
                         if left <= 0:
                             break
-                        cond.wait(left)
+                        cond.wait(min(left, 0.25))
                     return bool(results) or alive[0] == 0
             def _settled_failed():
                 # Snapshot under cond (Pickle seq1776 #3):
@@ -2388,6 +2495,8 @@ class FusionJob:
             _spawned = {"agnes": 0, "cloudflare": 0}
             _orig_spawn = _spawn
             def _spawn_counted(fn, kind):
+                if self.cancel_event.is_set():
+                    return  # .34: cancel stops new spawns
                 _spawned[kind] += 1
                 _orig_spawn(fn)
             try:
@@ -2584,6 +2693,9 @@ class FusionJob:
                         f"agnes 429, backoff {AGNES_429_BACKOFF_S}s "
                         "then one retry")
                     time.sleep(AGNES_429_BACKOFF_S)
+                    if self.cancel_event.is_set():
+                        raise _ProviderError(
+                            "cancelled", retryable=False)
                     img = self._provider_edit(pname, shot, i, base=_base_snap)
                 # Atomic publish: a half-written file must never be
                 # served/zipped as a finished slot (Cue seq1355).
@@ -2658,8 +2770,11 @@ class FusionJob:
                 slot["composition"] = {"status": "skipped:gates_disabled"}
             else:
                 _metrics = {}
+                _img = None
                 try:
-                    _img = _Image.open(os.path.join(self.dir, f"slot{i + 1}.jpg"))
+                    with _Image.open(os.path.join(
+                            self.dir, f"slot{i + 1}.jpg")) as _f:
+                        _img = _f.convert("RGB")
                     slot["output_size"] = list(_img.size)
                     slot["gate_fails"] = _gate_slot(
                         _img, _base_snap, mode=self.mode,
@@ -2674,6 +2789,8 @@ class FusionJob:
                 # threads; _apply_gates reuses it when the file
                 # identity still matches, else recomputes.
                 try:
+                    if _img is None:
+                        raise ValueError("slot image unreadable")
                     _fv, _fd = _face_gate(_img)
                     _st = os.stat(os.path.join(
                         self.dir, f"slot{i + 1}.jpg"))
@@ -2693,6 +2810,10 @@ class FusionJob:
                 _visual_hard = []
                 if _doomed and _auto < 1:
                     slot["visual_gate"] = "skipped_doomed"
+                elif _img is None:
+                    slot["visual_gate"] = "unverified"
+                    slot["visual_gate_detail"] = {
+                        "unverified": "slot image unreadable"}
                 elif not self.cancel_event.is_set():
                     slot["stage"] = "视觉复核中"
                     self._persist_meta()
@@ -2898,7 +3019,13 @@ class FusionJob:
                     # real face too small/soft to survive mn=20
                     # still passes the auto gate here; recorded
                     # detail + manual checklist are the catch.
-                    if (i in (1, 3) and verdict == "fail"
+                    _pl = (getattr(self, "_plan", None) or {}
+                           ).get("placements") or []
+                    _item_only = (
+                        not _pl[i].get("person")
+                        if i < len(_pl) and isinstance(_pl[i], dict)
+                        else i in (1, 3))
+                    if (_item_only and verdict == "fail"
                             and not detail.startswith("STRONG")):
                         slot["face_gate"] = "skipped_item_only"
                         slot["face_gate_detail"] = (
@@ -3649,7 +3776,18 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False, default=str).encode()
+        # .34: slot threads mutate meta concurrently; a bare
+        # dumps can hit "dictionary changed size" -> retry on a
+        # deepcopy snapshot instead of 500ing the poll.
+        for _try in range(5):
+            try:
+                body = json.dumps(obj, ensure_ascii=False,
+                                  default=str).encode()
+                break
+            except RuntimeError:
+                if _try == 4:
+                    raise
+                obj = copy.deepcopy(obj)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -3708,6 +3846,7 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.replace("__VERSION__", _ver).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -3898,6 +4037,8 @@ class Handler(BaseHTTPRequestHandler):
                     "quality", "fast") or plan not in ("on", "off"):
                 return self._json(
                     {"error": "mode/tier/plan 不合法"}, 400)
+            for _old in list(JOBS.values()):
+                _old.cancel_event.set()  # .34 single active job
             job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id),
                             mode, speed_tier=tier,
                             plan_enabled=(plan == "on"))

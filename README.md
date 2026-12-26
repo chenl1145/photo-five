@@ -287,3 +287,16 @@ thinking 在 22s 窗口内有效必用；快版先到先扣住，等 thinking �
 `judge=thinking|fast|backup-agnes-2.5-flash`。环境变量可调：
 `PHOTO_FIVE_PLAN_WAIT_S` / `PHOTO_FIVE_PLAN_THINK_SOFT_S` /
 `PHOTO_FIVE_REVIEW_WAIT_S` / `PHOTO_FIVE_REVIEW_THINK_SOFT_S`。
+
+## .34（2026-12-26，主人令只用增强版＋全量自查）
+
+规划与复核只发 Agnes thinking 版，不再快版双发；快版仅在
+thinking 报错（立即）或挂死超 17s/15s 时兜底，窗口规划 26s、
+复核 24s（复核窗口从取得信号量起算，排队不吃预算）。
+Pickle seq1834：delay 路由不算 primary，备份不等 alt-base；
+SSE 非 data 行/流内 error/普通 JSON error 边界修复。
+全量自查修：取消止血（竞速不再新派生、clean 认取消、429
+重试查取消）、服务端单活跃 job、meta 并发序列化重试、槽位图
+打开失败兜底、规划 surface/element 禁区词与 zone id 碰撞、
+短句/重复句只降级该槽、极端比例 resize、orig 改 JPEG、
+poll 404 清旧任务、HTML no-store、正脸豁免按 placement。
