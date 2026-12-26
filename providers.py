@@ -1028,9 +1028,6 @@ class AgnesProvider:
                                 host, timeout=self.timeout)
                             conn.sock = _s2
                             pooled = False
-                        else:
-                            if _s2 is not None:
-                                _s2.close()
                     if conn is not None:
                         pass  # reprobe survivor: fall to request
                     else:
