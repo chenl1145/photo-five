@@ -319,6 +319,23 @@ REDRAW_VARIANTS = [
 ]
 
 
+class _AttemptSlots:
+    """Thread-safe attempt counter (Cue seq1728): hedge duplicates
+    run _clean_call concurrently; increment-then-read as two steps
+    could hand both calls the same slot (same key). Take the
+    attempt number in one locked step so slots never repeat."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def take(self):
+        with self._lock:
+            slot = self._next
+            self._next += 1
+            return slot
+
+
 class FusionJob:
     def __init__(self, job_id, workdir, mode="locked", gates_enabled=True):
         # Owner seq1508: gates always on, no switch (page/env/
@@ -595,11 +612,10 @@ class FusionJob:
                   "composition, light and colours exactly as-is. "
                   "Add nobody and nothing new.")
         try:
-            _clean_attempt = [0]
+            _clean_slots = _AttemptSlots()
             def _clean_call():
-                _clean_attempt[0] += 1
                 return _AG(timeout=55).edit(
-                    self.base, prompt, slot=_clean_attempt[0] - 1)
+                    self.base, prompt, slot=_clean_slots.take())
             img = run_hedged(_clean_call, 25.0, HedgeBudget(max_hedges=1),
                              max_wait=80.0).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
