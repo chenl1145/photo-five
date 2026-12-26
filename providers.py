@@ -743,9 +743,10 @@ class AgnesProvider:
 
     # Multi-key pool (2026-12-25): AGNES_API_KEYS=k1,k2,... or
     # AGNES_API_KEY + AGNES_API_KEY_2..9 (env or .env). Five slots
-    # spread across keys, per-key concurrency capped (default 3
-    # since .15 fastest: 5 slots + early hedges must not queue
-    # behind the semaphore; 429 stops hedging batch-wide,
+    # spread across keys, per-key concurrency capped (default 6
+    # since .16 Agnes 3-key race: 5 slots x 1/key + clean 1/key
+    # must not queue behind the semaphore -- probe 2026-12-26
+    # 15 concurrent = 5/key, zero 429, all ok;
     # AGNES_PER_KEY_CONCURRENCY), 429 rotates to the next key.
     _sems = {}
     _sems_lock = threading.Lock()
@@ -806,7 +807,7 @@ class AgnesProvider:
         with cls._sems_lock:
             if key not in cls._sems:
                 cap = max(1, int(os.environ.get(
-                    "AGNES_PER_KEY_CONCURRENCY", "3")))
+                    "AGNES_PER_KEY_CONCURRENCY", "6")))
                 cls._sems[key] = threading.Semaphore(cap)
             return cls._sems[key]
 
@@ -842,8 +843,20 @@ class AgnesProvider:
                 keys.append(env[f"AGNES_API_KEY_{i}"])
         self.keys = list(dict.fromkeys(keys))
         self.key = self.keys[0] if self.keys else ""
+        # Relay base (.17 connectivity): user's own Cloudflare
+        # Worker forwards to Agnes and inlines the result image
+        # as b64 (result host agnes-ai.space is as unreachable
+        # from his network as apihub). Races with direct bases;
+        # whichever TLS-connects first wins, diag shows host.
+        # workers.dev reachability from CN is NOT guaranteed --
+        # if all three fail the circuit breaker still falls to
+        # CF, and a local node via PHOTO_FIVE_PROXY remains.
+        relay = env.get("AGNES_RELAY_BASE",
+                        "https://agnes-relay.1006116687.workers.dev/v1")
         self.bases = ["https://apihub.agnes-ai.com/v1",
                       "https://apihub.agnes-ai.cn/v1"]
+        if relay and relay.lower() != "none":
+            self.bases.append(relay.rstrip("/"))
 
     def available(self):
         return bool(self.key)
@@ -888,8 +901,13 @@ class AgnesProvider:
                     "Agnes key pool saturated (all keys busy)",
                     retryable=True)
             try:
-                return self._edit_key(key, base_img, prompt)
+                _img = self._edit_key(key, base_img, prompt)
+                if self.last_diag is not None:
+                    self.last_diag["key_idx"] = (start + off) % n
+                return _img
             except ProviderError as e:
+                if self.last_diag is not None:
+                    self.last_diag["key_idx"] = (start + off) % n
                 last = e
                 if e.status != 429:
                     raise
