@@ -1,0 +1,1106 @@
+--- app.py.bak-20261226-pre-update21	2026-12-26 05:35:03.410965428 +0000
++++ app.py	2026-12-26 05:47:21.133744648 +0000
+@@ -24,8 +24,15 @@
+ ROOT = os.path.dirname(os.path.abspath(__file__))
+ JOBS_DIR = os.path.join(ROOT, "jobs")
+ JOBS = {}
++_QUOTA_LOCK = threading.Lock()
++_PROXY_LOCK = threading.Lock()
++_RUNNING_VERSION = None
++try:
++    _RUNNING_VERSION = open(os.path.join(ROOT, 'VERSION')).read().strip()
++except Exception:
++    _RUNNING_VERSION = 'dev'
+ 
+-PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
++PAGE = """<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+ <title>photo-five · 底图生成五张</title>
+ <style>body{font-family:system-ui;margin:24px;background:#111;color:#eee}
+ #drop{border:2px dashed #666;border-radius:12px;padding:36px;text-align:center;cursor:pointer}
+@@ -37,7 +44,7 @@
+ .st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
+ .card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
+ </style>
+-<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span> <button id=updCheck>立即检测更新</button></h2>
++<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span> <button id=updCheck>立即检测更新</button> <button id=stopSvc>停止服务</button></h2>
+ <p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
+ <p>模式：
+ <label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
+@@ -51,10 +58,10 @@
+ <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
+ <p class=st id=proxyInfo></p>
+ <p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；中转是主人自用 Cloudflare Worker（默认进竞速，胜出时 Agnes key 与底图经该 Worker 转发，含此默认值的 exe 不要外传；AGNES_RELAY_BASE=none 可关）。有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
+-<input id=proxyInput size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
++<input id=proxyInput type=password size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
+ <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
+ <script>
+-let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
++let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false,pollSeq=0,chkSeq=0;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const drop=document.getElementById('drop'),file=document.getElementById('file'),info=document.getElementById('info');
+ drop.onclick=()=>{file.value='';file.click();};
+ // Whole page is the drop target (owner seq1560/1561): after the first
+@@ -66,19 +73,40 @@
+ window.addEventListener('dragleave',e=>{e.preventDefault();if(--dragDepth<=0){dragDepth=0;setOver(false);}});
+ document.addEventListener('dragstart',()=>{internalDrag=true;});
+ document.addEventListener('dragend',()=>{internalDrag=false;dragDepth=0;setOver(false);});
+-window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;setOver(false);if(internalDrag){internalDrag=false;return;}
++window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;setOver(false);if(internalDrag){internalDrag=false;info.textContent='这是结果图，不用拖回页面；拖新底图进来生成下一组';return;}
+  const fs=e.dataTransfer?[...e.dataTransfer.files]:[];
+  if(!fs.length&&e.dataTransfer)for(const it of e.dataTransfer.items||[]){const g=it.kind==='file'?it.getAsFile():null;if(g)fs.push(g);}
+  const f=fs.find(x=>!x.type||x.type.startsWith('image/'))||fs[0];
+- if(f)upload(f);else info.textContent='没识别到图片文件，再拖一次底图进来';});
++ if(f){if(fs.length>1)info.textContent='拖了'+fs.length+'个文件，只取第一张生成';upload(f);}else info.textContent='没识别到图片文件，再拖一次底图进来';});
+ file.onchange=()=>{const f=file.files[0];file.value='';upload(f);};
+-document.addEventListener('paste',e=>{const f=[...(e.clipboardData?e.clipboardData.files:[])].find(x=>x.type.startsWith('image/'));if(f)upload(f);});
+-async function chkUpd(){try{const r=await fetch('/api/update');const d=await r.json();document.getElementById('upd').textContent=d.msg||'';
++document.addEventListener('paste',e=>{if(/INPUT|TEXTAREA/.test((e.target||{}).tagName||''))return;const f=[...(e.clipboardData?e.clipboardData.files:[])].find(x=>x.type.startsWith('image/'));if(f)upload(f);});
++async function chkUpd(){const seq=++chkSeq;try{const r=await fetch('/api/update');const d=await r.json().catch(()=>({}));
++ if(seq!==chkSeq)return null;
++ if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++ document.getElementById('upd').textContent=(d.msg||'')+((d.sources&&d.sources.length)?' ['+d.sources.join('，')+']':'');
+  if(d.proxy)document.getElementById('proxyInfo').textContent='网络代理: '+d.proxy+'（PHOTO_FIVE_PROXY 可覆盖，none=直连）';
+- if(d.state==='done'&&!window._updAlerted){window._updAlerted=d.msg;alert(d.msg);}}catch(e){}}
++ if(d.state==='done'&&!window._updAlerted){window._updAlerted=d.msg;alert(d.msg);}
++ return d;}catch(e){if(seq===chkSeq)document.getElementById('upd').textContent='更新状态读取失败: '+e.message;return null;}}
+ chkUpd();setInterval(chkUpd,5000);
+-document.getElementById('updCheck').onclick=async()=>{document.getElementById('upd').textContent='更新检查中…';await fetch('/api/update-check',{method:'POST'});chkUpd();};
+-async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
++document.getElementById('updCheck').onclick=async()=>{const btn=document.getElementById('updCheck'),el=document.getElementById('upd');
++ if(btn.disabled)return;btn.disabled=true;const old=btn.textContent;const t0=Date.now();
++ el.textContent='更新检测中… 0s（逐源探测，最多约6秒出结果）';
++ const tick=setInterval(()=>{btn.textContent='检测中 '+Math.round((Date.now()-t0)/1000)+'s';},500);
++ try{const r=await fetch('/api/update-check',{method:'POST'});const d=await r.json().catch(()=>({}));
++  if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++  if(d.busy)el.textContent=d.msg;
++  const cid=d.check_id;const deadline=Date.now()+180000;
++  while(Date.now()<deadline){await new Promise(res=>setTimeout(res,600));const s=await chkUpd();
++   if(s&&(!cid||s.check_id===cid)&&['ok','fail','done'].includes(s.state))break;
++   if(s&&s.state==='downloading')el.textContent=s.msg+'（已 '+Math.round((Date.now()-t0)/1000)+'s）';}
++  if(Date.now()>=deadline)el.textContent='更新检测超时（后台仍在进行，状态会自动刷新）';
++ }catch(e){el.textContent='更新检测失败: '+e.message+'（点按钮可重试）';}
++ finally{clearInterval(tick);btn.disabled=false;btn.textContent=old;chkUpd();}};
++async function upload(f){if(!f)return;
++ if(f.type&&!f.type.startsWith('image/')){info.textContent='这不是图片文件，拖一张底图进来';return;}
++ if(f.size>25*1024*1024){info.textContent='底图超过25MB，先压缩再拖';return;}
++ lastFile=f;const seq=++uploadSeq;closeLb();
++ if(jobId)fetch('/api/jobs/'+jobId+'/cancel',{method:'POST'}).catch(()=>{});
+  // Immediate visible reaction + drop the old round at once, so a
+  // second base image never looks ignored and stale polls cannot
+  // repaint the previous five over the new round.
+@@ -92,48 +120,91 @@
+   const tier=document.querySelector('input[name=tier]:checked').value;
+   const r=await fetch('/api/jobs?mode='+mode+'&tier='+tier,{method:'POST',body:await f.arrayBuffer(),
+     headers:{'Content-Type':f.type||'application/octet-stream'}});
+-  const j=await r.json();
++  const j=await r.json().catch(()=>({}));
+   if(seq!==uploadSeq)return;
+   if(!r.ok||!j.job_id)throw new Error(j.error||('HTTP '+r.status));
+-  jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 档位:'+(tier==='fast'?'最快档(CF优先)':'稳质档(Agnes优先)')+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
++  jobId=j.job_id;try{localStorage.setItem('pfJobId',jobId);}catch(e){} jobMode=mode; baseInfo='通道: '+j.provider_label+' · 档位:'+(tier==='fast'?'最快档(CF优先)':'稳质档(Agnes优先)')+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
+   render(j); timer=setInterval(poll,2000);poll();
+- }catch(err){if(seq===uploadSeq)info.textContent='这张底图没启动成功：'+err.message+'，再拖一次即可';}}
+-async function poll(){const id=jobId;if(!id)return;const r=await fetch('/api/jobs/'+id);const j=await r.json();if(id!==jobId)return;render(j);
+- if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review'].includes(s.status))){clearInterval(timer);
+-  document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}}
+-function render(j){lastJob=j;document.getElementById('zip').disabled=!j.slots.some(s=>['done','needs_review'].includes(s.status));document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
++ }catch(err){if(seq===uploadSeq){info.textContent='这张底图没启动成功：'+err.message+'，再拖一次即可';document.getElementById('grid').innerHTML='<div class=card><div class=st>启动失败，再拖一次底图</div></div>';}}}
++async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
++ try{const r=await fetch('/api/jobs/'+id);const j=await r.json().catch(()=>({}));
++  if(id!==jobId||seq!==pollSeq)return;
++  if(!r.ok)throw new Error('HTTP '+r.status+' '+(j.error||''));
++  render(j);
++  if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review'].includes(s.status))){clearInterval(timer);
++   document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
++ }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
++function render(j){lastJob=j;const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
+  j.slots.forEach(s=>{const c=document.createElement('div');c.className='card';
+-  c.innerHTML='<div class=st>#'+s.slot_id+' '+s.depth_layer+' · '+s.subject_type+'/'+s.pose_or_state+' · '+s.status+
+-   (s.status==='running'&&s.started_at_ms?' · <span class=live data-t='+s.started_at_ms+'>'+((Date.now()-s.started_at_ms)/1000).toFixed(1)+'s</span> · '+esc(s.stage||'生成中'):(s.elapsed_ms?' · '+(s.elapsed_ms/1000).toFixed(1)+'s':''))+(s.variant_label?' · 变体:'+esc(s.variant_label):'')+
+-   (s.face_gate?' · 正脸闸:'+s.face_gate:'')+
+-   (s.outside_max_diff!==undefined?' · mask外diff:'+s.outside_max_diff:'')+'</div>'+
+-   (['done','needs_review'].includes(s.status)?'<img title="点击放大" onclick="openLb('+s.slot_id+')" src="/api/jobs/'+jobId+'/slots/'+s.slot_id+'.jpg?t='+Date.now()+'">':'')+
++  c.innerHTML='<div class=st>#'+esc(s.slot_id)+' '+esc(s.depth_layer)+' · '+esc(s.subject_type)+'/'+esc(s.pose_or_state)+' · '+esc(s.status)+
++   (s.status==='running'&&s.started_at_ms?' · <span class=live data-t="'+esc(s.started_at_ms)+'">'+((Date.now()-s.started_at_ms)/1000).toFixed(1)+'s</span> · '+esc(s.stage||'生成中'):(s.elapsed_ms?' · '+(s.elapsed_ms/1000).toFixed(1)+'s':''))+(s.variant_label?' · 变体:'+esc(s.variant_label):'')+
++   (s.face_gate?' · 正脸闸:'+esc(s.face_gate):'')+
++   (s.outside_max_diff!==undefined?' · mask外diff:'+esc(s.outside_max_diff):'')+'</div>'+
++   (['done','needs_review'].includes(s.status)?'<img title="点击放大" alt="slot'+esc(s.slot_id)+'" onerror="this.remove()" onclick="openLb('+s.slot_id+')" src="/api/jobs/'+encodeURIComponent(jobId)+'/slots/'+s.slot_id+'.jpg?v='+(s.redraw_count||0)+'-'+(s.elapsed_ms||0)+'">':'')+
+    (s.gate_fails&&s.gate_fails.length?'<div class=st>闸:'+esc(s.gate_fails.join(','))+'</div>':'')+
+   (s.manual_checklist?'<div class=st>人工核对(' + esc(s.manual_checklist_status||'pending') + '):'+esc(s.manual_checklist.join('/'))+'</div>':'')+
+    (s.diag?'<div class=st>诊断: '+esc(s.diag.provider||'')+' '+(esc(s.diag.endpoint||''))+' connect='+(s.diag.connect_ms??'-')+'ms gen='+(s.diag.gen_ms??'-')+'ms out='+esc(JSON.stringify(s.diag.out||''))+' proxy='+esc(s.diag.proxy||'')+'</div>':'')+
+    (s.thumbnail_flag?'<div class=st>'+esc(s.thumbnail_flag)+'</div>':'')+
+    (s.fail_reason?'<div class=st>'+esc(s.fail_reason)+'</div>':'')+
+-   '<br><button onclick="redraw('+s.slot_id+')">单张重抽</button>'+
+-   (s.status==='needs_review'?' <button onclick="acceptSlot('+s.slot_id+')">接受此图</button>':'');
++   '<br><button '+(s.status==='running'?'disabled ':'')+'onclick="redraw('+s.slot_id+')">单张重抽</button>'+
++   (s.status==='needs_review'?' <button onclick="acceptSlot('+s.slot_id+')">接受此图</button>':'')+
++   (s.prev_available?' <button onclick="restoreSlot('+s.slot_id+')">恢复上一张</button>':'');
+   g.appendChild(c);});}
+-document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{const m=document.querySelector('input[name=mode]:checked').value;const t=document.getElementById('modeTip');if(jobId&&lastFile&&m!==jobMode){t.innerHTML='已切换到'+(m==='locked'?'锁构图':'多机位')+'，当前五张仍是旧模式结果。<button onclick="upload(lastFile)">按新模式重跑整组</button>';}else t.textContent='';});
++document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{const m=document.querySelector('input[name=mode]:checked').value;const t=document.getElementById('modeTip');if(jobId&&lastFile&&m!==jobMode){t.innerHTML='已切换到'+(m==='locked'?'锁构图':'多机位')+'，当前五张仍是旧模式结果。<button onclick="upload(lastFile)">按新模式重跑整组</button>';}else t.textContent='已选模式：'+(m==='locked'?'锁构图':'多机位')+'，拖底图开始';});
++document.querySelectorAll('input[name=tier]').forEach(r=>r.onchange=()=>{const t=document.querySelector('input[name=tier]:checked').value;info.textContent='已选档位：'+(t==='fast'?'最快档（CF优先）':'稳质档（Agnes优先）')+'，下次生成生效';});
+ function lbSlots(){return lastJob?lastJob.slots.filter(s=>['done','needs_review'].includes(s.status)).map(s=>s.slot_id):[]}
+ function openLb(n){const a=lbSlots();lbIdx=Math.max(0,a.indexOf(n));showLb();}
+-function showLb(){const a=lbSlots();if(!a.length)return;const n=a[lbIdx];document.getElementById('lbImg').src='/api/jobs/'+jobId+'/slots/'+n+'.jpg?t='+Date.now();document.getElementById('lbCap').textContent='#'+n+' / '+a.length+' · ←/→切换 · Esc关闭';document.getElementById('lb').style.display='block';}
++function showLb(){const a=lbSlots();if(!a.length){closeLb();return;}lbIdx=Math.max(0,Math.min(lbIdx,a.length-1));const n=a[lbIdx];document.getElementById('lbImg').src='/api/jobs/'+jobId+'/slots/'+n+'.jpg?t='+Date.now();document.getElementById('lbCap').textContent='第'+(lbIdx+1)+'张（槽#'+n+'）/ 共'+a.length+'张'+' · ←/→切换 · Esc关闭';document.getElementById('lb').style.display='block';}
+ function closeLb(){document.getElementById('lb').style.display='none';}
+-document.addEventListener('keydown',e=>{if(document.getElementById('lb').style.display!=='block')return;const a=lbSlots();if(e.key==='Escape')closeLb();else if(e.key==='ArrowRight'){lbIdx=(lbIdx+1)%a.length;showLb();}else if(e.key==='ArrowLeft'){lbIdx=(lbIdx-1+a.length)%a.length;showLb();}});
++document.addEventListener('keydown',e=>{if(document.getElementById('lb').style.display!=='block')return;const a=lbSlots();if(e.key==='Escape')closeLb();else if(!a.length)return;else if(e.key==='ArrowRight'){lbIdx=(lbIdx+1)%a.length;showLb();}else if(e.key==='ArrowLeft'){lbIdx=(lbIdx-1+a.length)%a.length;showLb();}});
+ setInterval(()=>document.querySelectorAll('.live').forEach(el=>el.textContent=((Date.now()-+el.dataset.t)/1000).toFixed(1)+'s'),500);
+-async function redraw(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/redraw',{method:'POST'});
+- clearInterval(timer);timer=setInterval(poll,2000);poll();}
+-async function acceptSlot(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/accept',{method:'POST'});poll();}
+-document.getElementById('zip').onclick=()=>location='/api/jobs/'+jobId+'/download.zip';
+-document.getElementById('copyDiag').onclick=async()=>{const j=lastJob;let t='photo-five 诊断\n版本: '+document.querySelector('h2 .st').textContent+'\n代理: '+document.getElementById('proxyInfo').textContent+'\n更新: '+document.getElementById('upd').textContent+'\n';
+- if(j){t+='job='+j.job_id+' mode='+j.mode+' base='+JSON.stringify(j.base_size||'')+' clean='+(j.clean_base||'')+'\n';
+-  j.slots.forEach(s=>{t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\n';});}
++async function redraw(n){const id=jobId;info.textContent='#'+n+' 单张重抽中…';
++ try{const r=await fetch('/api/jobs/'+id+'/slots/'+n+'/redraw',{method:'POST'});
++  const d=await r.json().catch(()=>({}));
++  if(id!==jobId)return;
++  if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++  clearInterval(timer);timer=setInterval(poll,2000);poll();
++ }catch(e){if(id===jobId)info.textContent='#'+n+' 重抽没启动: '+e.message;}}
++async function acceptSlot(n){const id=jobId;info.textContent='#'+n+' 接受处理中…';
++ try{const r=await fetch('/api/jobs/'+id+'/slots/'+n+'/accept',{method:'POST'});
++  const d=await r.json().catch(()=>({}));
++  if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++  if(id!==jobId)return;info.textContent='#'+n+' 已接受（'+(d.status||'')+'）';poll();
++ }catch(e){if(id===jobId)info.textContent='#'+n+' 接受失败: '+e.message;}}
++document.getElementById('zip').onclick=async()=>{if(!jobId){info.textContent='还没有可打包的结果，先拖底图生成';return;}
++ info.textContent='打包下载中…';
++ try{const r=await fetch('/api/jobs/'+jobId+'/download.zip');
++  if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error('HTTP '+r.status+' '+(d.error||''));}
++  const b=await r.blob();const a=document.createElement('a');
++  a.href=URL.createObjectURL(b);a.download='photo-five.zip';a.click();
++  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
++  info.textContent='打包下载完成（'+Math.round(b.size/1024)+'KB）';
++ }catch(e){info.textContent='打包下载失败: '+e.message;}};
++document.getElementById('copyDiag').onclick=async()=>{const j=lastJob;let t='photo-five 诊断\\n版本: '+document.querySelector('h2 .st').textContent+'\\n代理: '+document.getElementById('proxyInfo').textContent+'\\n更新: '+document.getElementById('upd').textContent+'\\n';
++ if(j){t+='job='+j.job_id+' mode='+j.mode+' base='+JSON.stringify(j.base_size||'')+' clean='+(j.clean_base||'')+'\\n';
++  j.slots.forEach(s=>{t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\\n';});}
+  try{await navigator.clipboard.writeText(t);info.textContent='诊断已复制，粘贴发回来即可';}
+- catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();info.textContent='诊断已复制（兼容模式）';}};
+-document.getElementById('proxySave').onclick=async()=>{const v=document.getElementById('proxyInput').value.trim();const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:v})});const d=await r.json();document.getElementById('connResult').textContent=d.msg||d.error||'';chkUpd();};
+-document.getElementById('connTest').onclick=async()=>{const el=document.getElementById('connResult');el.textContent='测连通中…';try{const r=await fetch('/api/connect-test');const d=await r.json();el.textContent=d.results.map(x=>x.host+': '+(x.ok?('通 '+x.ms+'ms'):('不通'))).join(' · ');}catch(e){el.textContent='测连通失败: '+e.message;}};
++ catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch(_){}ta.remove();info.textContent=ok?'诊断已复制（兼容模式）':'复制失败，诊断文本：'+t;}};
++document.getElementById('proxySave').onclick=async()=>{const btn=document.getElementById('proxySave'),el=document.getElementById('connResult');
++ if(btn.disabled)return;btn.disabled=true;el.textContent='保存代理中…';
++ try{const v=document.getElementById('proxyInput').value.trim();
++  const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:v})});
++  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++  el.textContent=d.msg||'已保存';document.getElementById('proxyInput').value='';chkUpd();
++ }catch(e){el.textContent='保存代理失败: '+e.message;}finally{btn.disabled=false;}};
++document.getElementById('connTest').onclick=async()=>{const btn=document.getElementById('connTest'),el=document.getElementById('connResult');
++ if(btn.disabled)return;btn.disabled=true;const old=btn.textContent;const t0=Date.now();
++ el.textContent='测连通中… 0s（三条路并行探，最多约6秒）';
++ const tick=setInterval(()=>{btn.textContent='测连通 '+Math.round((Date.now()-t0)/1000)+'s';},500);
++ try{const r=await fetch('/api/connect-test',{method:'POST'});const d=await r.json().catch(()=>({}));
++  if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
++  el.textContent=d.results.map(x=>x.host+': '+(x.ok?('通 '+x.ms+'ms'):('不通（'+(x.error||'未知')+'）'))).join(' · ');
++ }catch(e){el.textContent='测连通失败: '+e.message;}
++ finally{clearInterval(tick);btn.disabled=false;btn.textContent=old;}};
++document.getElementById('proxyInput').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('proxySave').click();});
++try{const _saved=localStorage.getItem('pfJobId');if(_saved){jobId=_saved;baseInfo='已恢复上一组';timer=setInterval(poll,2000);poll();}}catch(e){}
++document.getElementById('stopSvc').onclick=async()=>{if(!confirm('停止 photo-five 服务？再双击 exe 重启'))return;try{await fetch('/api/stop',{method:'POST'});}catch(e){}document.body.innerHTML='<h2>服务已停止，再双击 exe 重启</h2>';};
++async function restoreSlot(n){try{const r=await fetch('/api/jobs/'+jobId+'/slots/'+n+'/restore',{method:'POST'});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));info.textContent='#'+n+' 已恢复上一张';poll();}catch(e){info.textContent='恢复失败: '+e.message;}}
+ </script></html>"""
+ 
+ 
+@@ -575,7 +646,7 @@
+                     snap = copy.deepcopy(self.meta)
+                 tmp = os.path.join(
+                     self.dir, f".meta.{uuid.uuid4().hex}.tmp")
+-                with open(tmp, "w") as fh:
++                with open(tmp, "w", encoding="utf-8") as fh:
+                     json.dump(snap, fh, ensure_ascii=False)
+                 os.replace(tmp, os.path.join(self.dir, "meta.json"))
+         except Exception as e:  # noqa: BLE001 - must not kill job
+@@ -585,7 +656,18 @@
+                   f"{e!r}", file=sys.stderr)
+ 
+     def prepare(self, raw):
+-        img = _Image.open(_io.BytesIO(raw)).convert("RGB")
++        from PIL import ImageOps as _ImageOps
++        _im = _Image.open(_io.BytesIO(raw))
++        if _im.size[0] * _im.size[1] > 40_000_000:
++            raise ValueError("底图像素过大（上限4000万像素）")
++        _im = _ImageOps.exif_transpose(_im)
++        if _im.mode in ("RGBA", "LA", "P"):
++            _bg = _Image.new("RGB", _im.size, (255, 255, 255))
++            _rgba = _im.convert("RGBA")
++            _bg.paste(_rgba, mask=_rgba.split()[-1])
++            img = _bg
++        else:
++            img = _im.convert("RGB")
+         img.save(os.path.join(self.dir, "orig.png"))
+         w, h = img.size
+         scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
+@@ -896,7 +978,31 @@
+             if diag_sink is not None and d:
+                 diag_sink.append(d)
+ 
++    def _bump_quota(self, name):
++        try:
++            import datetime as _dt
++            qpath = os.path.join(JOBS_DIR, "quota.json")
++            with _QUOTA_LOCK:
++                q = {}
++                try:
++                    q = json.load(open(qpath, encoding="utf-8"))
++                    if not isinstance(q, dict):
++                        q = {}
++                except Exception:
++                    q = {}
++                today = _dt.date.today().isoformat()
++                day = q.setdefault(today, {})
++                day[name] = int(day.get(name, 0)) + 1
++                tmp = qpath + "." + uuid.uuid4().hex + ".tmp"
++                with open(tmp, "w", encoding="utf-8") as fh:
++                    json.dump(q, fh)
++                os.replace(tmp, qpath)
++        except Exception as e:
++            print(f"photo-five: quota bump failed {e!r}",
++                  file=sys.stderr)
++
+     def _provider_edit(self, name, shot, slot=0, base=None):
++        self._bump_quota(name)
+         """One engine call, race by tier (.16, owner 2026-12-26
+         Agnes-first, CF quality-for-speed not default):
+         quality 稳质档 (default): Agnes RACE_AGNES_KEYS keys all
+@@ -1069,6 +1175,12 @@
+             self._slot_locks[i].release()
+ 
+     def _run_slot_locked(self, i, _auto=0):
++        if self.cancel_event.is_set():
++            slot = self.meta["slots"][i]
++            if slot["status"] not in ("done", "needs_review"):
++                slot["status"] = "cancelled"
++                slot["stage"] = "已取消"
++            return
+         name, shot = self.shots[i]
+         slot = self.meta["slots"][i]
+         _vlabel, _vsuffix = REDRAW_VARIANTS[slot.get("variant_idx", 0) % len(REDRAW_VARIANTS)]
+@@ -1147,6 +1259,12 @@
+                     "agnes skipped (circuit open: connect failure "
+                     f"earlier this batch: {self._agnes_down_reason})")
+         for pname in chain:
++            if self.cancel_event.is_set():
++                slot["status"] = "cancelled"
++                slot["stage"] = "已取消"
++                slot["elapsed_ms"] = int((time.time() - t0) * 1000)
++                self._persist_meta()
++                return
+             slot["stage"] = f"生成中({pname})"
+             self._diag_tls.diag = None
+             try:
+@@ -1220,6 +1338,8 @@
+             slot["status"] = "failed"
+             slot["stage"] = "失败"
+             slot["fail_reason"] = "; ".join(failures)
++            slot["prev_available"] = os.path.exists(
++                os.path.join(self.dir, f"slot{i + 1}.prev.jpg"))
+         # error-class auto gate (owner seq1303): gross measurable
+         # defects -> needs_review, never silently done; manual
+         # checklist recorded for human/dual review.
+@@ -1422,7 +1542,7 @@
+                     # real face too small/soft to survive mn=20
+                     # still passes the auto gate here; recorded
+                     # detail + manual checklist are the catch.
+-                    if (i in (1, 3) and verdict != "pass"
++                    if (i in (1, 3) and verdict == "fail"
+                             and not detail.startswith("STRONG")):
+                         slot["face_gate"] = "skipped_item_only"
+                         slot["face_gate_detail"] = (
+@@ -1453,6 +1573,10 @@
+         if not all(snapshot) or not _snapshot_fresh():
+             with self._commit_lock:
+                 _incomplete()
++                if all(sl["status"] in ("done", "failed",
++                                         "needs_review", "cancelled")
++                       for sl in self.meta["slots"]):
++                    self.meta["gates_status"] = "complete"
+             return
+         try:
+             pairs = thumbnail_pair_diffs_images(
+@@ -1482,13 +1606,15 @@
+                 "pairs": pairs, "min_pair": worst,
+                 "threshold": THUMB_MIN_PAIR_DIFF,
+                 "pass": worst["diff"] >= THUMB_MIN_PAIR_DIFF}
+-            if worst["diff"] < THUMB_MIN_PAIR_DIFF:
+-                for n in worst["pair"]:
++            for _pair in pairs:
++                if _pair["diff"] >= THUMB_MIN_PAIR_DIFF:
++                    continue
++                for n in _pair["pair"]:
+                     slot = self.meta["slots"][n - 1]
+                     if slot["status"] == "done":
+                         slot["status"] = "needs_review"
+                     slot["thumbnail_flag"] = (
+-                        f"pair {worst['pair']} diff {worst['diff']} "
++                        f"pair {_pair['pair']} diff {_pair['diff']} "
+                         f"< {THUMB_MIN_PAIR_DIFF}: five not "
+                         "distinguishable at thumbnail size")
+             # Only this round's valid snapshot counts -- file existence
+@@ -1499,6 +1625,18 @@
+         self._persist_meta()
+ 
+     def run_all(self):
++        try:
++            self._run_all_inner()
++        except Exception as e:  # noqa: BLE001
++            self.meta["error"] = f"run_all failed: {e!r}"
++            self.meta["gates_status"] = "complete"
++            for sl in self.meta["slots"]:
++                if sl["status"] in ("pending", "running"):
++                    sl["status"] = "failed"
++                    sl["fail_reason"] = self.meta["error"]
++            self._persist_meta()
++
++    def _run_all_inner(self):
+         self.t0 = time.time()
+         # .15 fastest: warm endpoint probe/TLS pool and run
+         # clean SPECULATIVELY in parallel with the five slots.
+@@ -1519,10 +1657,11 @@
+             # No stagger: slots map slot%keys (3 keys -> 2+2+1),
+             # per-key semaphore caps concurrency. The old 1.6s
+             # stagger added 6.4s before slot5 even started.
+-            futs = [ex.submit(self._run_slot, i) for i in range(5)]
++            futs = [ex.submit(self._run_slot, i) for i in range(5)
++                    if not self.cancel_event.is_set()]
+             for f in futs:
+                 f.result()
+-        _clean_th.join(timeout=60)
++        _clean_th.join(timeout=180)
+         self._propagate_clean_base_review()
+         self._apply_gates()  # incl. group_gate_fails recompute
+ 
+@@ -1585,28 +1724,55 @@
+                         self.meta.get("clean_base_needs_review")),
+                     "thumbnail_flag": slot.get("thumbnail_flag")}
+         self._persist_meta()
+-        return slot
++        return slot if slot["status"] == "done" else None
+ 
+     def cancel(self):
+         self.cancel_event.set()
+ 
++    def restore_prev(self, n):
++        slot = self.meta["slots"][n - 1]
++        prev = os.path.join(self.dir, f"slot{n}.prev.jpg")
++        if slot["status"] != "failed" or not os.path.exists(prev):
++            return None
++        with self._commit_lock:
++            os.replace(prev, os.path.join(self.dir, f"slot{n}.jpg"))
++            slot["status"] = "needs_review"
++            slot["stage"] = "待复核"
++            slot["prev_available"] = False
++            slot["fail_reason"] = "已恢复上一张（重抽失败），人工核对"
++        self._persist_meta()
++        return slot
++
+     def zip_bytes(self):
++        import copy as _copy
++        with self._commit_lock:
++            meta = _copy.deepcopy(self.meta)
++        ready = [i for i in range(1, 6)
++                 if meta["slots"][i - 1]["status"]
++                 in ("done", "needs_review")]
++        if not ready:
++            raise ValueError("还没有可打包的图（0/5 完成）")
++        missing = []
+         buf = _io.BytesIO()
+         with _zipfile.ZipFile(buf, "w", _zipfile.ZIP_DEFLATED) as z:
+             for i in range(1, 6):
+                 # Only this round's valid slots ship; a leftover file
+                 # for a failed/running slot must not be packaged
+                 # (Cue seq1355).
+-                if self.meta["slots"][i - 1]["status"] not in (
++                if meta["slots"][i - 1]["status"] not in (
+                         "done", "needs_review"):
+                     continue
+                 p = os.path.join(self.dir, f"slot{i}.jpg")
+                 try:
+-                    if os.path.exists(p):
+-                        z.write(p, f"slot{i}.jpg")
+-                except FileNotFoundError:
+-                    continue  # quarantined by a concurrent redraw
+-            z.writestr("meta.json", json.dumps(self.meta, ensure_ascii=False))
++                    z.write(p, f"slot{i}.jpg")
++                except (FileNotFoundError, OSError):
++                    missing.append(i)
++            if missing:
++                z.writestr("MISSING.txt",
++                           "缺图槽位: " + ",".join(map(str, missing)))
++            meta["zip_missing_slots"] = missing
++            z.writestr("meta.json", json.dumps(
++                meta, ensure_ascii=False, default=str))
+         return buf.getvalue()
+ 
+ 
+@@ -1676,7 +1842,11 @@
+ 
+ def _ed_decode_point(s):
+     y = int.from_bytes(s, "little") & (2 ** 255 - 1)
++    if y >= _ED_Q:
++        raise ValueError("non-canonical y encoding")
+     x = _ed_xrecover(y)
++    if x == 0 and (s[31] >> 7):
++        raise ValueError("negative zero encoding")
+     if (x & 1) != (s[31] >> 7):
+         x = _ED_Q - x
+     if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_Q != 0:
+@@ -1728,103 +1898,201 @@
+         except ValueError: out.append(0)
+     return tuple(out)
+ 
+-def _fetch(url, timeout=8):
++def _fetch(url, timeout=8, max_bytes=2_000_000):
+     import urllib.request
+     from providers import _urlopen as _proxy_urlopen
++    if not url.startswith("https://"):
++        raise ValueError("update source must be https")
+     req = urllib.request.Request(url, headers={"User-Agent": "photo-five"})
+     with _proxy_urlopen(req, timeout=timeout) as r:
+-        return r.read()
++        data = r.read(max_bytes + 1)
++    if len(data) > max_bytes:
++        raise ValueError(f"response too large >{max_bytes}B")
++    return data
+ 
+ def _source_label(base):
+     return urlparse(base).hostname or base
+ 
+-def _self_update():
++def _update_bases():
++    """UPDATE_BASES honoring AGNES_RELAY_BASE (Pickle seq1785 #4):
++    =none drops the personal Worker update source too; a custom
++    relay replaces it (its /update/ route). Env unset = default
++    list (tests monkeypatch UPDATE_BASES directly)."""
++    relay = os.environ.get("AGNES_RELAY_BASE")
++    if relay is None:
++        try:
++            from providers import _dot_env
++            relay = _dot_env().get("AGNES_RELAY_BASE")
++        except Exception:
++            relay = None
++    if relay is None:
++        return list(UPDATE_BASES)
++    relay = relay.strip()
++    rest = [b for b in UPDATE_BASES if "workers.dev" not in b]
++    if relay.lower() == "none" or not relay:
++        return rest
++    _u = urlparse(relay)
++    if (_u.scheme != "https" or not _u.hostname or _u.username
++            or _u.query or _u.fragment):
++        return rest
++    return [relay.rstrip("/").removesuffix("/v1") + "/update/"] + rest
++
++def _self_update(check_id=None):
+     if not _UPDATE_LOCK.acquire(blocking=False):
+-        return
++        return False
+     try:
+-        _self_update_locked()
++        if UPDATE_STATUS.get("state") == "done" and check_id == "auto":
++            return True  # pending restart: don't overwrite
++        _self_update_locked(check_id)
++    except Exception as e:  # noqa: BLE001
++        UPDATE_STATUS.update(state="fail",
++                             msg=f"更新检查异常: {e!r}")
+     finally:
+         _UPDATE_LOCK.release()
++    return True
+ 
+-def _self_update_locked():
++def _self_update_locked(check_id=None):
+     try:
+         local = open(os.path.join(ROOT, "VERSION")).read().strip()
+     except Exception:
+         local = "0"
+-    UPDATE_STATUS.update(state="checking",
++    check_id = check_id or uuid.uuid4().hex[:8]
++    UPDATE_STATUS.update(state="checking", sources=[], check_id=check_id,
+                          msg="更新检查中…（当前 " + local + "）")
+-    # Query every source in parallel and take the newest: mirrors
+-    # lag, first-hit would miss updates; sequential 7x8s also made
+-    # a dead network look like "no detection at all".
++    bases = _update_bases()
++    # Parallel probe, shared deadline (Pickle seq1785 #1): every
++    # thread gets only the time left to the common deadline, join
++    # also bounded by it -- never 7x serial waits. Results land
++    # in UPDATE_STATUS as they arrive (page shows progress).
+     results = {}
++    probe_deadline = time.monotonic() + 6
+     def _probe(base):
+         try:
++            left = max(0.5, probe_deadline - time.monotonic())
+             v = _fetch(base + "VERSION?t=" + str(int(time.time())),
+-                       timeout=8).decode().strip()
+-            results[base] = v if v else None
++                       timeout=min(5, left),
++                       max_bytes=64).decode().strip()
++            results[base] = v if re.fullmatch(
++                r"\d+(\.\d+){1,5}", v or "") else None
+         except Exception as e:
+             results[base] = e
++        done = []
++        for b in bases:
++            if b in results:
++                v = results[b]
++                done.append(_source_label(b) + "="
++                            + (v if isinstance(v, str) and v
++                               else "不通"))
++        if UPDATE_STATUS.get("check_id") != check_id:
++            return  # stale probe must not overwrite newer state
++        UPDATE_STATUS["sources"] = done
++        UPDATE_STATUS["msg"] = (
++            "更新检查中…已探 " + str(len(done)) + "/"
++            + str(len(bases)) + " 源（当前 " + local + "）")
+     ths = [threading.Thread(target=_probe, args=(b,), daemon=True)
+-           for b in UPDATE_BASES]
++           for b in bases]
+     [th.start() for th in ths]
+-    [th.join(timeout=10) for th in ths]
++    for th in ths:
++        th.join(max(0.0, probe_deadline - time.monotonic()))
+     detail = []
+-    remote, base_used = None, None
+-    for base in UPDATE_BASES:
++    advertised = {}
++    for base in bases:
+         v = results.get(base)
+         if isinstance(v, str) and v:
+             detail.append(_source_label(base) + "=" + v)
+-            if remote is None or _ver_tuple(v) > _ver_tuple(remote):
+-                remote, base_used = v, base
+-        else:
++            advertised[base] = v
++        elif base in results:
+             detail.append(_source_label(base) + "=不通")
++        else:
++            detail.append(_source_label(base) + "=超时")
+     UPDATE_STATUS["sources"] = detail
+-    if not remote:
++    if not advertised:
+         UPDATE_STATUS.update(state="fail",
+             msg="更新检查失败：所有更新源都连不上（当前 " + local
+                 + "；" + "，".join(detail) + "）")
+         return
+-    if _ver_tuple(remote) <= _ver_tuple(local):
++    # Target version = highest SIGNED manifest that verifies,
++    # not highest advertised (Pickle seq1785 #2): a poisoned /
++    # broken source advertising 9999.0 must not DoS the legit
++    # update. Try candidate versions descending; a candidate is
++    # accepted only from a source whose whole set verifies
++    # against that candidate, else fall back to next-highest.
++    candidates = sorted({v for v in advertised.values()
++                         if _ver_tuple(v) > _ver_tuple(local)},
++                        key=_ver_tuple, reverse=True)
++    if not candidates:
++        remote = max(advertised.values(), key=_ver_tuple)
+         UPDATE_STATUS.update(state="ok",
+             msg="已是最新版 " + local + "（源上最高 " + remote + "）")
+         return
+-    UPDATE_STATUS.update(state="downloading",
+-        msg="发现新版 " + remote + "，下载中…")
+-    # Whole set from ONE source + signed manifest gate before
+-    # anything is replaced. A source that cannot serve the full
+-    # verified set is abandoned as a whole.
+-    ordered = [base_used] + [b for b in UPDATE_BASES if b != base_used]
+-    staged = None
+-    for base in ordered:
+-        cand = {}
+-        for name in UPDATE_FILES + ["manifest.json"]:
++    staged, remote = None, None
++    dl_deadline = time.monotonic() + 150
++    for cand_ver in candidates:
++        if staged or time.monotonic() > dl_deadline:
++            break
++        ordered = [b for b in bases if advertised.get(b) == cand_ver]
++        UPDATE_STATUS.update(state="downloading",
++            msg="发现新版 " + cand_ver + "，下载校验中…")
++        for base in ordered:
++            if time.monotonic() > dl_deadline:
++                break
++            # manifest first (small): verify signature before
++            # downloading the whole set from a fake-high source
+             try:
+-                data = _fetch(base + name + "?t=" + str(int(time.time())),
+-                              timeout=20)
++                man = _fetch(base + "manifest.json?t="
++                             + str(int(time.time())), timeout=10,
++                             max_bytes=65536)
++                _m = json.loads(man.decode("utf-8"))
++                _payload = json.dumps(
++                    {"version": _m["version"], "files": _m["files"]},
++                    sort_keys=True, separators=(",", ":")).encode()
++                if (_m["version"] != cand_ver
++                        or not _ed_verify(bytes.fromhex(_m["sig"]),
++                                          _payload)):
++                    continue
+             except Exception:
+-                data = None
+-            if not data:
+-                cand = None
+-                break
+-            cand[name] = data
+-        if cand is None:
+-            continue
+-        if cand["VERSION"].decode("utf-8", "replace").strip() != remote:
+-            continue
+-        if not _manifest_ok(cand.pop("manifest.json"), cand, remote):
+-            continue  # unsigned / hash mismatch: reject whole set
+-        try:
+-            for name, data in cand.items():
+-                if name.endswith(".py"):
+-                    compile(data.decode("utf-8"), name, "exec")
+-        except Exception:
+-            continue
+-        staged = cand
+-        break
++                continue
++            cand = {}
++            names = UPDATE_FILES
++            for i, name in enumerate(names):
++                if time.monotonic() > dl_deadline:
++                    cand = None
++                    break
++                UPDATE_STATUS["msg"] = (
++                    "发现新版 " + cand_ver + "，下载中 " + str(i + 1)
++                    + "/" + str(len(names)) + "（"
++                    + _source_label(base) + "）…")
++                try:
++                    data = _fetch(base + name + "?t="
++                                  + str(int(time.time())),
++                                  timeout=min(15, max(
++                                      1, dl_deadline
++                                      - time.monotonic())))
++                except Exception:
++                    data = None
++                if not data:
++                    cand = None
++                    break
++                cand[name] = data
++            if cand is None:
++                continue
++            if cand["VERSION"].decode("utf-8", "replace").strip() != cand_ver:
++                continue
++            if not _manifest_ok(man, cand, cand_ver):
++                continue
++            try:
++                for name, data in cand.items():
++                    if name.endswith(".py"):
++                        compile(data.decode("utf-8"), name, "exec")
++            except Exception:
++                continue
++            staged, remote = cand, cand_ver
++            break
+     if not staged:
+         UPDATE_STATUS.update(state="fail",
+-            msg="新版 " + remote + " 下载/校验失败（无单一更新源能整套"
+-                "下齐并通过签名校验），仍用 " + local)
++            msg="新版下载/校验失败（候选 " + "、".join(candidates)
++                + " 均无单一更新源能整套下齐并通过签名校验），仍用 "
++                + local)
+         return
+     _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
+     _backups = {}
+@@ -1852,6 +2120,11 @@
+             msg="新版 " + remote + " 替换失败已回滚（" + repr(e)
+                 + "），仍用 " + local)
+         return
++    try:
++        with open(os.path.join(ROOT, "manifest.json"), "wb") as fh:
++            fh.write(man)
++    except Exception:
++        pass
+     UPDATE_STATUS.update(state="done",
+         msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
+             "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
+@@ -1861,7 +2134,7 @@
+     # notice new versions (the .19 complaint).
+     while True:
+         try:
+-            _self_update()
++            _self_update(check_id="auto")
+         except Exception:
+             pass
+         time.sleep(600)
+@@ -1883,6 +2156,8 @@
+     equal to the listening port."""
+     if not value:
+         return False
++    if "@" in value:
++        return False
+     try:
+         u = urlparse("//" + value.strip())
+         host, port = u.hostname, u.port
+@@ -1890,7 +2165,7 @@
+         return False
+     if (host or "").lower() not in _LOOPBACK_HOSTS:
+         return False
+-    return port is None or port == server_port
++    return (port or 80) == server_port
+ 
+ 
+ def _local_request_ok(headers, server_port):
+@@ -1922,7 +2197,7 @@
+         port = u.port
+     except ValueError:
+         return False
+-    if u.scheme.lower() not in ("http", "https", "socks5",
++    if u.scheme.lower() not in ("http", "socks5",
+                                 "socks5h"):
+         return False
+     if not u.hostname or port is None or not 1 <= port <= 65535:
+@@ -1950,8 +2225,9 @@
+         lines[-1] += "\n"
+     if proxy:
+         lines.append(f"PHOTO_FIVE_PROXY={proxy}\n")
+-    tmp = envp + ".tmp"
+-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
++    tmp = envp + "." + uuid.uuid4().hex + ".tmp"
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+         fh.writelines(lines)
+         fh.flush()
+         os.fsync(fh.fileno())
+@@ -1966,27 +2242,84 @@
+ 
+ 
+ class Handler(BaseHTTPRequestHandler):
++    timeout = 60
++    server_version = "photo-five"
++    sys_version = ""
++
+     def log_message(self, *a):
+         pass
+ 
++    def handle_error(self, request, client_address):
++        pass  # broken pipes etc: never traceback-spam / hang
++
++    def _guarded(self, fn):
++        try:
++            fn()
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++        except Exception as e:  # noqa: BLE001
++            try:
++                self._json({"error": f"server error: {e!r}"}, 500)
++            except Exception:
++                pass
++
+     def _json(self, obj, code=200):
+         body = json.dumps(obj, ensure_ascii=False, default=str).encode()
+         self.send_response(code)
+         self.send_header("Content-Type", "application/json; charset=utf-8")
++        self.send_header("Cache-Control", "no-store")
++        self.send_header("X-Content-Type-Options", "nosniff")
+         self.send_header("Content-Length", str(len(body)))
+         self.end_headers()
+         self.wfile.write(body)
+ 
++    def _connect_test(self):
++        from providers import (_tls_connect, agnes_bases,
++                               resolve_proxy)
++        targets = []
++        for base in agnes_bases():
++            u = urlparse(base)
++            if u.hostname:
++                targets.append((u.hostname, u.port or 443))
++        results = [None] * len(targets)
++        def _probe(i, h, p):
++            t0 = time.monotonic()
++            try:
++                sock = _tls_connect(h, p, 5, resolve_proxy(h))
++                sock.close()
++                results[i] = {"host": h, "ok": True,
++                              "ms": int((time.monotonic()-t0)*1000)}
++            except Exception as e:
++                results[i] = {"host": h, "ok": False,
++                              "error": str(e)[:120]}
++        ths = [threading.Thread(target=_probe, args=(i, h, p),
++                                daemon=True)
++               for i, (h, p) in enumerate(targets)]
++        [th.start() for th in ths]
++        deadline = time.monotonic() + 6
++        for th in ths:
++            th.join(max(0.0, deadline - time.monotonic()))
++        for i, (h, p) in enumerate(targets):
++            if results[i] is None:
++                results[i] = {"host": h, "ok": False,
++                              "error": "timeout"}
++        return self._json({"results": results})
++
+     def do_GET(self):
++        self._guarded(self._get)
++
++    def _get(self):
+         if not _local_request_ok(self.headers,
+                                  self.server.server_address[1]):
+             return self._json({"error": "forbidden"}, 403)
+         path = urlparse(self.path).path
++        if path == "/healthz":
++            return self._json({"app": "photo-five",
++                               "version": _RUNNING_VERSION,
++                               "pid": os.getpid(),
++                               "cv2": _cv2_available()})
+         if path == "/":
+-            try:
+-                _ver = open(os.path.join(ROOT, "VERSION")).read().strip()
+-            except Exception:
+-                _ver = "dev"
++            _ver = _RUNNING_VERSION
+             body = PAGE.replace("__VERSION__", _ver).encode()
+             self.send_response(200)
+             self.send_header("Content-Type", "text/html; charset=utf-8")
+@@ -1999,6 +2332,8 @@
+                                "proxy": _proxy_display(
+                                    _resolve_proxy())})
+         if path == "/api/connect-test":
++            return self._connect_test()
++        if False:
+             # Same endpoint config as the race itself (Pickle
+             # seq1774 #3): AGNES_RELAY_BASE=none/custom honoured,
+             # and a probe that outlives the join deadline is
+@@ -2039,9 +2374,12 @@
+             q = {}
+             if os.path.exists(qpath):
+                 try:
+-                    q = json.load(open(qpath))
+-                except Exception:
+-                    q = {}
++                    q = json.load(open(qpath, encoding="utf-8"))
++                    if not isinstance(q, dict):
++                        raise ValueError("quota not a dict")
++                except Exception as e:
++                    return self._json(
++                        {"error": f"quota.json 损坏: {e!r}"}, 500)
+             today = datetime.date.today().isoformat()
+             return self._json({"date": today, "used_today": q.get(today, {}),
+                                "note": "free engines only; real cap is "
+@@ -2056,7 +2394,10 @@
+             if len(parts) == 3:
+                 return self._json(job.meta)
+             if len(parts) == 4 and parts[3] == "download.zip":
+-                data = job.zip_bytes()
++                try:
++                    data = job.zip_bytes()
++                except ValueError as e:
++                    return self._json({"error": str(e)}, 409)
+                 self.send_response(200)
+                 self.send_header("Content-Type", "application/zip")
+                 self.send_header("Content-Disposition",
+@@ -2078,7 +2419,10 @@
+                     _valid = False
+                 if not _valid or not os.path.exists(f):
+                     return self._json({"error": "not ready"}, 404)
+-                data = open(f, "rb").read()
++                try:
++                    data = open(f, "rb").read()
++                except OSError:
++                    return self._json({"error": "not ready"}, 404)
+                 self.send_response(200)
+                 self.send_header("Content-Type", "image/jpeg")
+                 self.send_header("Content-Length", str(len(data)))
+@@ -2088,6 +2432,9 @@
+         self._json({"error": "not found"}, 404)
+ 
+     def do_POST(self):
++        self._guarded(self._post)
++
++    def _post(self):
+         # CSRF/DNS-rebinding guard for every POST (Pickle
+         # seq1774 #1): cross-site pages get 403 before any
+         # state change; the same-origin UI is unaffected.
+@@ -2097,8 +2444,36 @@
+         path = urlparse(self.path).path
+         parts = path.strip("/").split("/")
+         if path == "/api/update-check":
+-            threading.Thread(target=_self_update, daemon=True).start()
+-            return self._json({"ok": True, "msg": "更新检查中…"})
++            # Never silent: if a check/download already holds the
++            # lock, say so instead of looking like a dead button.
++            if not _UPDATE_LOCK.acquire(blocking=False):
++                return self._json(
++                    {"ok": True, "busy": True,
++                     "check_id": UPDATE_STATUS.get("check_id"),
++                     "msg": "已有更新检查/下载进行中："
++                            + UPDATE_STATUS.get("msg", "")})
++            cid = uuid.uuid4().hex[:8]
++            UPDATE_STATUS.update(state="checking", sources=[],
++                                 check_id=cid, msg="更新检查中…")
++            def _run_owned():
++                try:
++                    _self_update_locked(cid)
++                except Exception as e:  # noqa: BLE001
++                    UPDATE_STATUS.update(
++                        state="fail", msg=f"更新检查异常: {e!r}")
++                finally:
++                    _UPDATE_LOCK.release()
++            threading.Thread(target=_run_owned, daemon=True).start()
++            return self._json({"ok": True, "check_id": cid,
++                               "msg": "更新检查中…"})
++        if path == "/api/connect-test":
++            return self._connect_test()
++        if path == "/api/stop":
++            self._json({"ok": True, "msg": "服务停止中，关掉页面即可；再双击 exe 重启"})
++            threading.Thread(target=lambda: (time.sleep(0.3),
++                                             os._exit(0)),
++                             daemon=True).start()
++            return
+         if path == "/api/proxy":
+             # application/json only: a cross-site text/plain
+             # form post (no preflight) is rejected even before
+@@ -2120,15 +2495,20 @@
+                 payload = json.loads(self.rfile.read(length))
+             except Exception:
+                 return self._json({"error": "bad json"}, 400)
+-            if not isinstance(payload, dict) or not isinstance(
+-                    payload.get("proxy", ""), str):
++            if not isinstance(payload, dict) or "proxy" not in payload \
++                    or not isinstance(payload.get("proxy"), str):
+                 return self._json({"error": "bad payload"}, 400)
+             proxy = payload.get("proxy", "").strip()
+             if not _valid_proxy(proxy):
+                 return self._json(
+                     {"error": "代理格式不对，例 http://127.0.0.1:7890"},
+                     400)
+-            _save_proxy_env(proxy)
++            try:
++                with _PROXY_LOCK:
++                    _save_proxy_env(proxy)
++            except Exception as e:
++                return self._json(
++                    {"error": f"代理保存失败: {e!r}"}, 500)
+             if proxy:
+                 os.environ["PHOTO_FIVE_PROXY"] = proxy
+             else:
+@@ -2138,8 +2518,15 @@
+                 AgnesProvider._endpoint_cache = None
+             except Exception:
+                 pass
++            try:
++                from providers import AgnesProvider as _AP
++                _AP._conn_pool.clear()
++            except Exception:
++                pass
+             return self._json({"ok": True, "msg":
+-                               "代理已保存: " + (proxy or "系统代理")
++                               "代理已保存: "
++                               + (_proxy_display(proxy) if proxy
++                                  else "系统代理")
+                                + "，点测连通验证"})
+         if path == "/api/jobs":
+             try:
+@@ -2156,16 +2543,24 @@
+             qs = parse_qs(urlparse(self.path).query)
+             mode = qs.get("mode", ["locked"])[0]
+             tier = qs.get("tier", ["quality"])[0]
++            if mode not in ("locked", "multi") or tier not in (
++                    "quality", "fast"):
++                return self._json(
++                    {"error": "mode/tier 不合法"}, 400)
+             job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id),
+                             mode, speed_tier=tier)
+             JOBS[job_id] = job
+             try:
+                 job.prepare(raw)
+             except Exception as e:
+-                return self._json({"error": f"prepare failed: {e}"}, 400)
++                JOBS.pop(job_id, None)
++                import shutil as _sh
++                _sh.rmtree(job.dir, ignore_errors=True)
++                return self._json(
++                    {"error": f"底图读取失败: {e}"}, 400)
+             threading.Thread(target=job.run_all, daemon=True).start()
+             return self._json(job.meta, 201)
+-        if len(parts) == 6 and parts[0] == "api" and parts[3] == "slots" \
++        if len(parts) == 6 and parts[:2] == ["api", "jobs"] and parts[3] == "slots" \
+                 and parts[5] == "redraw":
+             job = JOBS.get(parts[2])
+             if not job:
+@@ -2184,7 +2579,7 @@
+                     {"ok": False, "slot": n,
+                      "error": "slot already running"}, 409)
+             return self._json({"ok": True, "slot": n})
+-        if len(parts) == 6 and parts[0] == "api" and parts[3] == "slots" \
++        if len(parts) == 6 and parts[:2] == ["api", "jobs"] and parts[3] == "slots" \
+                 and parts[5] == "accept":
+             job = JOBS.get(parts[2])
+             if not job:
+@@ -2196,14 +2591,34 @@
+             if not 1 <= n <= 5:
+                 return self._json({"error": "bad slot"}, 400)
+             slot = job.accept(n)
++            if slot is None:
++                return self._json(
++                    {"ok": False, "slot": n,
++                     "error": "该槽不是待复核状态，无需接受"}, 409)
+             return self._json({"ok": True, "slot": n,
+                                "status": slot["status"]})
+-        if len(parts) == 4 and parts[0] == "api" and parts[3] == "cancel":
++        if len(parts) == 6 and parts[:2] == ["api", "jobs"] \
++                and parts[3] == "slots" and parts[5] == "restore":
++            job = JOBS.get(parts[2])
++            if not job:
++                return self._json({"error": "job not found"}, 404)
++            try:
++                n = int(parts[4])
++            except ValueError:
++                return self._json({"error": "bad slot"}, 400)
++            slot = job.restore_prev(n) if 1 <= n <= 5 else None
++            if slot is None:
++                return self._json({"ok": False,
++                                   "error": "没有可恢复的上一张"}, 409)
++            return self._json({"ok": True, "slot": n,
++                               "status": slot["status"]})
++        if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "cancel":
+             job = JOBS.get(parts[2])
+             if not job:
+                 return self._json({"error": "job not found"}, 404)
+             job.cancel()
+-            return self._json({"ok": True, "cancelled": True})
++            return self._json({"ok": True, "cancelling": True,
++                               "msg": "已请求取消，已发出的生成请求无法撤回"})
+         self._json({"error": "not found"}, 404)
+ 
+ 
+@@ -2215,7 +2630,10 @@
+     if _cv2_available():
+         import cv2
+         return f"cv2 {cv2.__version__} ({sys.executable})"
+-    venv_py = os.path.join(ROOT, ".venv", "bin", "python")
++    venv_py = os.path.join(
++        ROOT, ".venv",
++        "Scripts" if os.name == "nt" else "bin",
++        "python.exe" if os.name == "nt" else "python")
+     if (os.path.exists(venv_py)
+             and os.path.abspath(sys.executable)
+             != os.path.abspath(venv_py)
+@@ -2243,7 +2661,22 @@
+             _Image.new("RGB", (64, 64))), daemon=True).start()
+     threading.Thread(target=_update_loop, daemon=True).start()
+     os.makedirs(JOBS_DIR, exist_ok=True)
+-    port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
++    try:
++        port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
++    except ValueError:
++        print("PHOTO_FIVE_PORT 不是数字", file=sys.stderr)
++        sys.exit(2)
++    class _Server(ThreadingHTTPServer):
++        allow_reuse_address = False
++        daemon_threads = True
++    try:
++        _srv = _Server(("127.0.0.1", port), Handler)
++    except OSError as e:
++        print(f"端口 {port} 被占用或无法绑定: {e}；"
++              "关掉旧 photo-five 或换 PHOTO_FIVE_PORT",
++              file=sys.stderr)
++        sys.exit(2)
+     print(f"photo-five on http://127.0.0.1:{port} "
+-          f"provider={os.environ.get('PHOTO_FIVE_PROVIDER', 'agnes(default)') }")
+-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
++          f"provider={os.environ.get('PHOTO_FIVE_PROVIDER', 'agnes(default)') }",
++          flush=True)
++    _srv.serve_forever()
