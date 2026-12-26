@@ -228,8 +228,11 @@ class CloudflareProvider:
             raise ProviderError("cloudflare detector unavailable: no token")
         W, H = img.size
         tiles = [(0, 0, W, H), (0, int(H * 0.30), W, int(H * 0.80))]
-        boxes = []
-        for (x0, y0, x1, y1) in tiles:
+        # Tiles in parallel (2026-12-26 speed): two serial CF
+        # calls with 60s timeouts sat in front of every job.
+        # Parallel + 20s cap bounds the pre-check at ~one call.
+        def _tile(tile):
+            x0, y0, x1, y1 = tile
             crop = img.crop((x0, y0, x1, y1)).convert("RGB")
             scale = min(1.0, 1024 / max(crop.size))
             if scale < 1.0:
@@ -237,7 +240,7 @@ class CloudflareProvider:
                                     max(16, int(crop.height * scale))),
                                    Image.LANCZOS)
             buf = io.BytesIO()
-            crop.save(buf, "JPEG", quality=90)
+            crop.save(buf, "JPEG", quality=85)
             body = json.dumps({"image": list(buf.getvalue())}).encode()
             req = urllib.request.Request(
                 f"https://api.cloudflare.com/client/v4/accounts/"
@@ -246,7 +249,7 @@ class CloudflareProvider:
                 headers={"Authorization": "Bearer " + self.token,
                          "Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with urllib.request.urlopen(req, timeout=20) as r:
                     j = json.loads(r.read().decode("utf-8", "replace"))
             except urllib.error.HTTPError as e:
                 raise ProviderError(
@@ -256,6 +259,7 @@ class CloudflareProvider:
             except Exception as e:
                 raise ProviderError(f"Cloudflare DETR network: {e}",
                                     retryable=True)
+            out = []
             for det in j.get("result") or []:
                 if det.get("label") != "person":
                     continue
@@ -263,12 +267,16 @@ class CloudflareProvider:
                 if score < min_score:
                     continue
                 b = det.get("box") or {}
-                boxes.append((
+                out.append((
                     int(x0 + b.get("xmin", 0) / scale),
                     int(y0 + b.get("ymin", 0) / scale),
                     int(x0 + b.get("xmax", 0) / scale),
                     int(y0 + b.get("ymax", 0) / scale),
                     round(score, 3)))
+            return out
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            boxes = [b for part in ex.map(_tile, tiles) for b in part]
         return boxes
 
     def edit(self, base_img, prompt, seed=None, slot=None):
@@ -551,10 +559,18 @@ class AgnesProvider:
             # Hedge duplicates must not queue behind a hung call
             # on a full key: if this key is saturated and others
             # remain, try the next key immediately.
-            if off < n - 1 and not sem.acquire(timeout=3):
-                continue
-            if off == n - 1:
-                sem.acquire()
+            # Bounded wait (2026-12-26 speed): the last key used to
+            # block indefinitely behind a hung call (75s), so a
+            # hedge duplicate queued instead of truncating the
+            # tail. Cap total semaphore wait at ~8s; saturated
+            # pool raises retryable and the caller falls back to
+            # Cloudflare (seconds) instead of waiting out a hang.
+            if not sem.acquire(timeout=3 if off < n - 1 else 5):
+                if off < n - 1:
+                    continue
+                raise ProviderError(
+                    "Agnes key pool saturated (all keys busy)",
+                    retryable=True)
             try:
                 return self._edit_key(key, base_img, prompt)
             except ProviderError as e:
@@ -571,13 +587,24 @@ class AgnesProvider:
         ratios = [(1, 1), (4, 3), (3, 4), (16, 9), (9, 16), (3, 2),
                   (2, 3), (21, 9)]
         ratio = min(ratios, key=lambda r: abs(w / h - r[0] / r[1]))
+        # Upload downscale (2026-12-26 speed): a 2400px base was
+        # sent as a ~1MB data URI on every call (clean + 5 slots
+        # + hedges), all on the user's uplink. Cap the upload at
+        # 1400px/q85 (~1/3 the bytes); the size tier still keys
+        # off the original base dims, so output resolution and
+        # composition are unchanged.
+        up = base_img
+        if max(w, h) > 1400:
+            s = 1400 / max(w, h)
+            up = base_img.resize((max(16, int(w * s)),
+                                  max(16, int(h * s))), Image.LANCZOS)
         body = json.dumps({
             "model": self.model, "prompt": prompt,
-            # 1K ~17s vs 2K ~27s measured 2026-12-25; small
+            # 1K ~13s vs 2K ~25s measured 2026-12-26; small
             # bases gain nothing from 2K output.
             "size": ("1K" if max(w, h) <= 1400 else "2K"),
             "ratio": f"{ratio[0]}:{ratio[1]}",
-            "extra_body": {"image": [_img_to_data_uri(base_img)]},
+            "extra_body": {"image": [_img_to_data_uri(up, quality=85)]},
         }).encode()
         last = None
         _t0 = time.time()
@@ -606,7 +633,12 @@ class AgnesProvider:
                 # Only quick connection failures try base 2;
                 # slow failures raise so hedge/pool redraws on
                 # another key.
-                if time.time() - _t0 > 25:
+                # .cn measured 2026-12-26: connection closed
+                # after 11.9s with no response. Only an instant
+                # .com refusal (<5s) is worth a .cn try; anything
+                # slower raises so hedge/pool redraws on .com
+                # with another key instead of burning ~12s more.
+                if time.time() - _t0 > 5:
                     raise last
         else:
             raise last or ProviderError("Agnes unreachable")
