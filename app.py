@@ -595,7 +595,13 @@ class FusionJob:
                   "composition, light and colours exactly as-is. "
                   "Add nobody and nothing new.")
         try:
-            img = _AG(timeout=75).edit(self.base, prompt).convert("RGB")
+            _clean_attempt = [0]
+            def _clean_call():
+                _clean_attempt[0] += 1
+                return _AG(timeout=55).edit(
+                    self.base, prompt, slot=_clean_attempt[0] - 1)
+            img = run_hedged(_clean_call, 25.0, HedgeBudget(max_hedges=1),
+                             max_wait=80.0).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
             self.base = img
             # Post-clean local re-verify (Cue seq1524): a returned
@@ -656,7 +662,7 @@ class FusionJob:
         trapezoid of the base image, which is exactly the pasted-on
         look the owner ruled out and wrong for other scene types.
         Whole-frame fusion only."""
-        return _AG(timeout=75).edit(self.base, self._prompt(shot), slot=slot)
+        return _AG(timeout=55).edit(self.base, self._prompt(shot), slot=slot)
 
     def _provider_edit(self, name, shot, slot=0):
         """One engine call. Only Agnes is hedged (60s; ~30s measured).
@@ -672,7 +678,7 @@ class FusionJob:
                 # not the same busy key/semaphore as the original.
                 return self._agnes_plain(
                     shot, slot + _attempt[0] - 1)
-            return run_hedged(_call, 40.0, self.hedge_budget, max_wait=150.0)
+            return run_hedged(_call, 35.0, self.hedge_budget, max_wait=95.0)
         if name == "cloudflare":
             return _CF().edit(self.base, self._prompt(shot))
         if name == "modelscope":
