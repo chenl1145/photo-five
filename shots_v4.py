@@ -43,7 +43,7 @@ COMMON = (
     "phone-photo grain and color. Any sign text visible and in focus "
     "must match the reference exactly, never garbled; text may naturally "
     "be cropped, angled or softly out of focus depending on the shot. "
-    "People pool rotates woman/parent-child/two/small group/item-only, back-view man near at most ONE; feet on "
+    "People vary every shot and group: elderly, student, cyclist, dog walker, friends chatting, delivery rider; NEVER default lone back-view backpack or adult holding child hand; feet on "
     "dry solid ground, never on/in water; original animals removed or "
     "replaced by a clearly different species/colour/pose/place. "
     "No watermark, no pasted-on look. "
@@ -68,7 +68,7 @@ SHOTS = [
      "SHOT 1, wide establishing photo: photographer stepped back and to "
      "the front-left, the whole scene in frame at a slight angle, clear "
      "blue morning sky with a few white clouds if sky is visible, crisp "
-     "side-back sunlight. ONE young woman with backpack, FAR LEFT, strong side profile, "
+     "side-back sunlight. ONE elderly man in a flat cap, FAR LEFT, strong side profile, "
      "about 18% of frame height, walks "
      "naturally through the scene, long morning shadow."),
     ("2_medium_overcast_right45",
@@ -82,7 +82,7 @@ SHOTS = [
      "ground to place it."),
     ("3_close_low_golden",
      "SHOT 3, close low-angle shot: phone held low looking slightly up, "
-     "golden-hour warm backlight with gentle lens flare. Parent-child pair, NEAR RIGHT, strong side profile, "
+     "golden-hour warm backlight with gentle lens flare. A woman in a long coat photographing the scene with her phone, NEAR RIGHT, strong side profile, "
      "about 35% of frame height, facing left toward "
      "the scene, the background softly blurred, warm rim light on his "
      "shoulders, long shadow stretching toward the camera."),
@@ -97,7 +97,7 @@ SHOTS = [
      "SHOT 5, medium-close tracking shot from the front-right at blue "
      "hour just after sunset: deep blue twilight sky if visible, any "
      "lights present in the scene glowing warm, phone night-photo look "
-     "with slight grain and warm-cool color contrast. Two visitors, CENTER-LEFT, strong side profile mid-stride, "
+     "with slight grain and warm-cool color contrast. A student in a hoodie holding a book, CENTER-LEFT, strong side profile mid-stride, "
      "about 25% of frame height, face in profile, "
      "warm light spilling on his jacket, soft evening shadow."),
 ]

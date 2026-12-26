@@ -107,7 +107,7 @@ LOCK = (
     "everyday Chinese casual clothing. Every person's face is turned "
     "away from the camera, bowed, in side profile or softly blurred; "
     "nobody looks at the camera and no front face is clearly visible. "
-    "People pool rotates woman/parent-child/two/small group/item-only; back-view man near at most ONE of five. "
+    "People vary every shot/group: elderly, student, cyclist, dog walker, friends chatting; NEVER default lone back-view backpack or adult holding child hand. "
 )
 # Error classes absorbed from every base image tried so far
 # (owner seq1303/1305: fix the software once, never hand-fix outputs
@@ -196,14 +196,14 @@ SHOTS = [
      'Weather/light: CLEAR morning, strong diagonal sun patches, crisp shadows, blue sky with a few soft white '
      'clouds if sky is visible, neutral daylight, soft morning sun from '
      'the left, cool clean light, soft short shadows, no orange tint. '
-     'ONE young Chinese woman, FAR LEFT zone, small (15-20% frame height), strong side profile walking left-to-right on dry ground. '
+     'ONE elderly Chinese man in a flat cap, FAR LEFT zone, small (15-20% frame height), strong side profile strolling left-to-right on dry ground, hands behind his back. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright center foreground, or none if no natural support.'),
     ('overcast_item_only',
      'Weather/light: MISTY overcast, background softened by thin mist, desaturated cool, pale grey-white clouded sky '
      'if visible, soft diffuse light with almost no hard shadows, even neutral tones. '
      'NO people in this shot. Item only, RIGHT foreground zone: ONE ordinary matte everyday item that '
-     'naturally belongs to this scene (for example a worn backpack, a thermos or a shopping bag ONLY if it '
+     'naturally belongs to this scene (for example a thermos, a shopping bag or a folded umbrella ONLY if it '
      'fits this place), medium-large and thumbnail-visible IF a natural empty support exists: resting '
      'flat on existing ground/floor/table, leaning on a solid wall/fixture, or hanging from an existing '
      'hook/fixture, contact shadow, away from pipe/spout/rim/railing/step edge; no empty support '
@@ -212,7 +212,7 @@ SHOTS = [
     ('golden_dusk_phone',
      'Weather/light: GOLDEN hour, WHOLE frame warm orange-gold incl. background, warm orange-pink sunset sky if '
      'visible, warm backlight, long soft shadows toward the camera, rim light on edges and hair. '
-     'Parent-child pair, NEAR RIGHT zone (adult 30-35% frame height, never foreground), strong side profile facing left, dry-ground landing. '
+     'A middle-aged Chinese woman in a floral blouse with a cloth shopping bag, NEAR RIGHT zone (30-35% frame height, never foreground), strong side profile facing left, dry-ground landing. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright left foreground catching warm light, or none if no support.'),
     ('after_rain_item_only',
@@ -233,7 +233,7 @@ SHOTS = [
      'Weather/light: BLUE hour, deep blue whole frame, foliage darkened with it, warm light glow, deep blue twilight '
      'sky if visible with a faint warm band at the horizon, any lights already present in the scene switched '
      'on with warm glow, cool blue ambient light, soft long shadows fading. '
-     'Two young Chinese visitors, CENTER-LEFT midground (22-28% frame height), strong side profiles walking together, dry-ground landing. '
+     'Two Chinese friends in casual sportswear, CENTER-LEFT midground (22-28% frame height), strong side profiles walking and chatting, one gesturing, dry-ground landing. '
      'Close-up/no-sky scene instead: no people, one large matte scene-fitting item resting/leaning/hanging on an existing '
      'fixture in the bright left-center foreground under warm light, or none if no support.'),
 ]

@@ -317,7 +317,7 @@ def _iou(a, b):
 
 
 def gate_slot(img, base=None, mode="locked", metrics_out=None,
-              shot_name="", original=None):
+              shot_name="", original=None, expected_long=1024):
     """Return list of failed auto-gate ids (empty = pass).
 
     composition_gate is locked-only (Pickle seq1403): multi mode
@@ -394,7 +394,9 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
         # capped at 1024 long edge -- otherwise every intended
         # 1K slot on a phone base flags needs_review. Small
         # bases keep expectation = base size, unchanged.
-        _exp_s = min(1.0, 1024 / max(base.size))
+        # .36: CF intended output is 768 (speed), Agnes 1K;
+        # caller passes the winning provider's expectation.
+        _exp_s = min(1.0, expected_long / max(base.size))
         if w * h < 0.95 * (base.size[0] * _exp_s) * (base.size[1] * _exp_s):
             fails.append(
                 f"low_res_fallback:out={w}x{h} "

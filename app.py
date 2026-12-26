@@ -12,6 +12,7 @@ import copy
 import json
 import math
 import os
+import random
 import re
 import sys
 import threading
@@ -787,6 +788,41 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
 PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
 
 
+# .36 owner: people were the same templates every group (lone
+# back-view with backpack / adult holding child's hand) and the
+# whole frame looked AI. Persona pool sampled per plan/job, five
+# slots distinct, those two templates banned as defaults.
+_PERSONA_POOL = [
+    "an elderly man in a flat cap and loose jacket strolling slowly, hands behind his back",
+    "a middle-aged woman in a floral blouse carrying a cloth shopping bag, mid-stride",
+    "a university student in a hoodie holding a book, glancing sideways",
+    "a young man in a denim jacket pushing a bicycle beside him",
+    "a woman in a long coat raising her phone to photograph the scene",
+    "an older couple walking arm in arm at an easy pace",
+    "a delivery rider in a helmet resting beside his scooter, checking his phone",
+    "a grandmother with a small shopping trolley pausing to look around",
+    "a man in a work shirt carrying a thermos, walking with a slight stoop",
+    "two friends in casual sportswear chatting as they walk, one gesturing",
+    "a woman in a sun hat walking a small leashed dog",
+    "a teenager in a tracksuit with a skateboard under one arm",
+    "an office worker in a blazer holding a coffee cup, hurrying past",
+    "a stocky man in a polo shirt fanning himself with a folded newspaper",
+    "a young woman in a knit sweater sitting sideways, legs crossed, looking away",
+    "a retired man in a vest doing slow morning stretches",
+    "a mother in a cardigan pushing an empty stroller, looking at shopfronts",
+    "a man in a rain jacket with an umbrella hooked over his wrist",
+]
+_ANTI_AI = (
+    " REAL PHONE SNAPSHOT, NOT AI ART: candid unposed moment, "
+    "natural imperfect framing, slight phone grain and mild JPEG "
+    "softness, muted true-to-life colours (never oversaturated, "
+    "no HDR glow, no beauty filter, no plastic/waxy skin, no "
+    "over-sharpened edges, no cinematic poster look); real fabric "
+    "wrinkles and creases, ordinary worn clothing, natural skin "
+    "texture, flyaway hair, believable depth of field with "
+    "background slightly soft, light and shadow exactly as a "
+    "phone camera would record them. Slightly soft/low-resolution "
+    "is FINE and preferred over glossy AI perfection.")
 _PLAN_PROMPT = (
     "You are the scene planner for a photo-variation tool. Look at "
     "this base photo and judge it BEFORE any edit, in this order: "
@@ -890,8 +926,22 @@ _PLAN_PROMPT = (
     "subject; indoor/outdoor color temperature consistent (warm "
     "lamps vs cool daylight through windows); clothing matches "
     "season and setting; people count/density plausible for the "
-    "space (no crowd in a tiny room, no lone giant in a plaza)."
-)
+    "space (no crowd in a tiny room, no lone giant in a plaza). "
+    "(7) PEOPLE DIVERSITY: every person slot a DIFFERENT kind of "
+    "person -- vary age (elderly/middle-aged/student/teen), "
+    "gender, build, clothing, posture and activity to fit THIS "
+    "scene (strolling elderly couple, student with a book, "
+    "cyclist pushing a bike, woman photographing, friends "
+    "chatting seated, dog walker, delivery rider resting...). "
+    "NEVER default to a lone back-view person with a backpack, "
+    "and NEVER default to an adult holding a child's hand; "
+    "those two templates are banned unless the scene truly "
+    "demands them. Name each person's age/build/clothing/"
+    "activity explicitly in the slot sentence. "
+    "(8) ANTI-AI LOOK: candid phone snapshot, slight grain and "
+    "softness, muted colours, real fabric wrinkles, natural "
+    "skin, no plastic gloss, no oversaturation, no HDR/beauty "
+    "filter; slightly blurry is fine, glossy AI is not.")
 
 # Outdoor-weather words that must never reach an indoor slot
 # sentence (planner slip guard; the indoor common block also
@@ -1197,6 +1247,7 @@ def _validate_plan(raw):
     zone_surfaces = " ".join(z["surface"].lower()
                              for z in zones.values())
     clean_slots, placements, seen_za = [], [], set()
+    _personas = random.SystemRandom().sample(_PERSONA_POOL, 5)
     person_slots = 0
     for i, (s_raw, p_raw) in enumerate(
             zip(slots, raw["placements"])):
@@ -1281,6 +1332,11 @@ def _validate_plan(raw):
                 lock += ("; never on " + " or ".join(forbid_surfaces))
             lock += ("; never invent stairs/bridge/platform/"
                      "doorway/window/road/railing/steps to stand on.")
+            lock += (f" Person in this slot: {_personas[i]}, "
+                     "East Asian, candid unposed posture, face "
+                     "turned away/side/bowed, no clear front face; "
+                     "NOT a lone back-view backpack template, NOT "
+                     "an adult holding a child's hand.")
             placements.append({
                 "person": True, "count": count, "zone": zone["id"],
                 "action": action, "surface": zone["surface"],
@@ -1491,7 +1547,7 @@ REVIEW_FAST_DELAY_S = _env_float(
 REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
-                  "new_structure", "floor")
+                  "new_structure", "floor", "ai_look")
 _REVIEW_FIX = {
     "visual_support": "REDRAW FIX: place the subject only on an "
     "existing solid surface from the reference (existing floor, "
@@ -1511,6 +1567,11 @@ _REVIEW_FIX = {
     "that floor's doors/railings/furniture (door ~1.25x person), "
     "head below that storey's slab, never as tall as upper-floor "
     "decorations, not floating between floors.",
+    "visual_ai_look": "REDRAW FIX: too AI-looking -- remake as "
+    "a candid phone snapshot: slight grain/softness, muted "
+    "colours, real fabric wrinkles, natural skin, no plastic "
+    "gloss, no oversaturation/HDR/beauty filter, believable "
+    "shadow; slightly blurry is fine.",
     "visual_new_structure": "REDRAW FIX: do NOT invent stairs, "
     "bridge, platform, door, window, road or railing; use only "
     "structures and surfaces already in the reference (existing "
@@ -1562,6 +1623,14 @@ _REVIEW_PROMPT = (
     "the door beside them, or as tall as upper-floor decorations/"
     "hanging signs while standing on a lower floor. Single-level "
     "scene: na. "
+    "7. ai_look: FAIL if the added people/items or whole frame "
+    "look obviously AI-generated: plastic/waxy skin, glossy "
+    "over-smooth surfaces, oversaturated colours, HDR glow, "
+    "beauty-filter faces, fake painted shadow, or the generic "
+    "template look (lone back-view person with backpack, adult "
+    "holding a child's hand as a stock pose). Slight blur, "
+    "grain and muted phone-photo softness PASS -- do not fail "
+    "for low resolution alone. "
     "No person/item added: support/water/scale/floor = na; still "
     "check 4 and 5. Only clear violations are fail; if unsure "
     "use uncertain, do not guess. Reply ONLY one JSON object: "
@@ -1569,7 +1638,8 @@ _REVIEW_PROMPT = (
     '"checks":{{"support":{{"result":"pass|fail|na|uncertain",'
     '"confidence":0.0,"evidence":"short Chinese"}},'
     '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
-    '"new_structure":{{...}},"floor":{{...}}}}}}'
+    '"new_structure":{{...}},"floor":{{...}},'
+    '"ai_look":{{...}}}}}}'
 )
 
 
@@ -2207,7 +2277,7 @@ class FusionJob:
                      "window, counter) as they are; main subject, "
                      "structure and sign text untouched; do not add "
                      "or remove anything else on a whim.")
-            return common + shot + block + note
+            return common + shot + block + _ANTI_AI + note
         return ((_v3.KEEP if self.mode == "locked" else _v4.COMMON)
                 + shot
                 + " PHYSICAL PLACEMENT: add a person only if an "
@@ -2218,7 +2288,7 @@ class FusionJob:
                   "lotus leaves, tabletops, railings or roofs, and "
                   "never invent stairs/bridge/platform/doorway/"
                   "window/road/railing/steps to stand on."
-                + note)
+                + _ANTI_AI + note)
 
     def _plan_worker(self):
         t0 = time.monotonic()
@@ -2812,7 +2882,9 @@ class FusionJob:
                     slot["gate_fails"] = _gate_slot(
                         _img, _base_snap, mode=self.mode,
                         metrics_out=_metrics, shot_name=name,
-                        original=getattr(self, "orig", None))
+                        original=getattr(self, "orig", None),
+                        expected_long=(768 if slot.get("provider")
+                                       == "cloudflare" else 1024))
                 except Exception as e:  # noqa: BLE001
                     slot["gate_fails"] = [f"gate_error:{e}"]
                 # Metrics persist pass or fail (seq1457 P0).

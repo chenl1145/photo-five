@@ -550,18 +550,21 @@ class CloudflareProvider:
         if scale < 1.0:
             img = img.resize((max(16, int(ow * scale)),
                               max(16, int(oh * scale))), Image.LANCZOS)
-        # Output long edge is ALWAYS 1024 (2026-12-26): the old
+        # Output long edge 768 (.36, was 1024): the old
         # no-upscale rule returned e.g. 352x256 for a small base,
         # useless as a fallback next to Agnes 1K. No neuron cost:
         # output is billed per MP with a 1MP minimum, so a 352px
         # output already paid the 1MP floor.
-        oscale = 1024 / max(ow, oh)
-        out_w = max(16, min(1024, round(ow * oscale / 16) * 16))
-        out_h = max(16, min(1024, round(oh * oscale / 16) * 16))
+        # .36 owner: lower quality for speed. CF 768 measured
+        # ~29% faster than 1024 (3.0s vs 4.3s), 512 no faster
+        # and visibly softer; neurons billed 1MP floor either way.
+        oscale = 768 / max(ow, oh)
+        out_w = max(16, min(768, round(ow * oscale / 16) * 16))
+        out_h = max(16, min(768, round(oh * oscale / 16) * 16))
         if ow >= oh:
-            out_w = 1024
+            out_w = 768
         else:
-            out_h = 1024
+            out_h = 768
         boundary = uuid.uuid4().hex
         buf = io.BytesIO(); img.save(buf, "JPEG", quality=92)
         parts = []
@@ -584,9 +587,9 @@ class CloudflareProvider:
         def _finish(img):
             # Cue seq1760: requesting 1024 is not enforcing it;
             # CF may return smaller. Normalise long edge to
-            # exactly 1024 so fallback size is a guarantee.
-            if max(img.size) != 1024:
-                sc = 1024 / max(img.size)
+            # exactly 768 so fallback size is a guarantee.
+            if max(img.size) != 768:
+                sc = 768 / max(img.size)
                 img = img.resize(
                     (max(16, round(img.size[0] * sc)),
                      max(16, round(img.size[1] * sc))),
@@ -985,15 +988,15 @@ class AgnesProvider:
         # that spec itself changed by owner decision to the 1K
         # cap above. Do not claim "quality unchanged".
         up = base_img
-        if max(w, h) > 1024:
-            s = 1024 / max(w, h)
+        if max(w, h) > 768:
+            s = 768 / max(w, h)
             up = base_img.resize((max(16, int(w * s)),
                                   max(16, int(h * s))), Image.LANCZOS)
         body = json.dumps({
             "model": self.model, "prompt": prompt,
             "size": "1K",
             "ratio": f"{ratio[0]}:{ratio[1]}",
-            "extra_body": {"image": [_img_to_data_uri(up, quality=80)]},
+            "extra_body": {"image": [_img_to_data_uri(up, quality=70)]},
         }).encode()
         # Connect/read split + endpoint race (2026-12-26, user
         # .13 screenshot: every slot 80-90s, WinError 10060 ->
