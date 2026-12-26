@@ -108,6 +108,14 @@ Agnes 429 先短退避（默认 8s，`PHOTO_FIVE_429_BACKOFF_S`）重试
 | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | Cloudflare Workers AI 免费档；令牌在 `.env`（0600），2026-12-25 已实测验通 |
 | `PHOTO_FIVE_ALLOW_MOCK=1` | 允许 mock 合成引擎进兜底池（离线演示，非 AI） |
 | `PHOTO_FIVE_PORT` | 端口，默认 8765 |
+| `PHOTO_FIVE_PROXY` | 代理覆盖（环境变量或 `.env`）：如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`；`none`=强制直连。不设时读系统代理（环境变量/Windows 注册表）。页面顶部显示当前代理 host（无凭据） |
+
+**连接诊断（2026-12-26）**：Agnes 首次调用并发探针竞速
+`.com`/`.cn`（只连 TCP+TLS、不发请求不烧额度，5s 内胜者缓存）；
+连接超时 6s 与生成读超时 55s 分离，连接失败快速落 Cloudflare
+且本批熔断（剩余槽/clean 不再试 Agnes）。每槽显示
+provider/端点/connect_ms/gen_ms，页面「一键复制诊断」可整段
+复制回传。Cloudflare 兜底输出恒 1024 长边。
 
 **只用免费（主人 2026-12-25 定版）**：付费通道全部排除；免费额度用完就停，
 绝不自动切付费。引擎池 = **Agnes（默认主引擎，五张并发）→ Cloudflare → 魔搭（仅最后兜底，主人 2026-12-25：太慢不得默认/首选）** → 硅基 Kolors（有 key 时，模型白名单写死防误扣）→ AI Horde（`PHOTO_FIVE_ALLOW_HORDE=1` 慢速兜底）→
@@ -167,7 +175,3 @@ DETR 多人闸 + Haar 正脸闸（skipped 降级 needs_review 不标 done）
 4. Cloudflare 已实测（见上表）；neurons 实际扣费未查 dashboard。即梦免费体验需登录，未试（涉及登录停报）。
 5. 底图样本为 workspace 内生成图（`imagine_media/`），非真实拍摄原图；
    真实底图效果以主人上传为准。
-
-## 自动更新
-exe 启动时查本仓 VERSION，有新版自动下载代码覆盖（保留 .env 与 jobs/）再启动。
-改代码后推仓必须同步 bump VERSION，否则用户端不更新。
