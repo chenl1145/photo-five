@@ -1,0 +1,316 @@
+--- app.py.bak-20261226-pre-v24	2026-12-26 07:14:50.239118998 +0000
++++ app.py	2026-12-26 07:15:48.536364817 +0000
+@@ -496,11 +496,14 @@
+             return slot
+ 
+ 
+-def _race_first(fns, max_wait=45.0):
+-    """Fire all fns at t0 concurrently, first success wins
++def _race_first(fns, max_wait=45.0, delays=None, cancel_event=None):
++    """Fire fns concurrently (optional per-fn start delays for
++    429-staggering, Pickle seq1794), first success wins
+     (.16 clean 3-key race). Losers are daemon threads, abandoned
+     (their quota is spent -- explicit trade, free tier).
+-    All fail -> prefer a 429 error, else first error."""
++    All fail -> prefer a 429 error, else first error.
++    cancel_event set -> raise TimeoutError promptly instead of
++    waiting out max_wait."""
+     results, errors = [], []
+     cond = threading.Condition()
+     alive = [len(fns)]
+@@ -517,15 +520,44 @@
+             with cond:
+                 alive[0] -= 1
+                 cond.notify_all()
+-    for fn in fns:
+-        threading.Thread(target=_w, args=(fn,), daemon=True).start()
++    delays = delays or [0.0] * len(fns)
++    def _delayed(fn, delay):
++        if delay > 0:
++            # Stagger: skip firing if a sibling already won or
++            # the job was cancelled during the delay (429 relief).
++            end = time.monotonic() + delay
++            while time.monotonic() < end:
++                with cond:
++                    if results:
++                        alive[0] -= 1
++                        cond.notify_all()
++                        return
++                if cancel_event is not None and cancel_event.is_set():
++                    break
++                time.sleep(0.05)
++            with cond:
++                if results:
++                    alive[0] -= 1
++                    cond.notify_all()
++                    return
++            if cancel_event is not None and cancel_event.is_set():
++                with cond:
++                    alive[0] -= 1
++                    cond.notify_all()
++                return
++        _w(fn)
++    for fn, delay in zip(fns, delays):
++        threading.Thread(target=_delayed, args=(fn, delay),
++                         daemon=True).start()
+     deadline = time.monotonic() + max_wait
+     with cond:
+         while not results and alive[0] > 0:
++            if cancel_event is not None and cancel_event.is_set():
++                break
+             left = deadline - time.monotonic()
+             if left <= 0:
+                 break
+-            cond.wait(left)
++            cond.wait(min(left, 0.2))
+         if results:
+             return results[0]
+         if errors and alive[0] == 0:
+@@ -612,6 +644,81 @@
+     r"(chair|table|counter|plant|furniture|fixture|sign|menu|"
+     r"window|door|wall|lamp|dragon|waterfall|bridge|tree|"
+     r"railing|steps?)\b[^,.;]*")
++
++_NEG_RE = re.compile(r"(?i)\b(no|not|never|without|avoid)\b")
++_BAN_SEQ_RE = re.compile(
++    r"(?i)\b(?:sky|sunset|sunrise|golden hour|blue hour|rain|"
++    r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
++    r"outdoor|street|garden|forest|mountain|beach)"
++    r"(?:\s+(?:sky|sunset|sunrise|golden hour|blue hour|rain|"
++    r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
++    r"outdoor|street|garden|forest|mountain|beach))*\b")
++_REMOVABLE_RE = re.compile(
++    r"(?i)\b(original\s+)?(people|person|man|woman|men|women|"
++    r"animal|dog|cat|vehicle|car|clutter|trash|rubbish)\b")
++_PROTECTED_NOUN = (
++    r"(?:chair|table|counter|plant|furniture|fixture|sign|menu|"
++    r"window|door|wall|lamp|dragon|waterfall|bridge|tree|"
++    r"railing|steps?)")
++
++
++def _scrub_indoor(s):
++    """Indoor ban scrub that respects negation (Pickle seq1794):
++    'no sky, no rain' is a prohibition, keep it verbatim instead
++    of inverting it to 'no interior light'. Hyphenated compounds
++    ('street-facing window') become 'outward-facing'. Affirmative
++    ban phrases collapse to one 'interior light'."""
++    parts = re.split(r"([,;])", s)
++    out = []
++    for part in parts:
++        if part in (",", ";") or not _INDOOR_BAN_RE.search(part):
++            out.append(part)
++            continue
++        m = _INDOOR_BAN_RE.search(part)
++        if _NEG_RE.search(part[:m.start()]):
++            out.append(part)  # negated ban = instruction to avoid
++            continue
++        part = re.sub(r"(?i)\b(?:sky|street|outdoor|garden)-",
++                      "outward-", part)
++        part = _BAN_SEQ_RE.sub("interior light", part)
++        out.append(part)
++    return "".join(out)
++
++
++def _scrub_remove(s):
++    """Protected-remove scrub that keeps removable targets
++    (Pickle seq1794): 'remove original person near the table'
++    must keep the person, only the protected noun phrase goes.
++    A clause removing ONLY protected things becomes
++    'remove clutter only'."""
++    parts = re.split(r"([,.;])", s)
++    out = []
++    for part in parts:
++        if part in (",", ".", ";") or not _SLOT_REMOVE_PROTECTED_RE.search(part):
++            out.append(part)
++            continue
++        vm = re.search(r"(?i)\b(remov\w*|delet\w*|taking away)\b",
++                       part)
++        verb = vm.group(1) if vm else "remove"
++        keep = _REMOVABLE_RE.findall(part)
++        if not keep:
++            out.append(f" {verb} clutter only" if part.startswith(" ")
++                       else f"{verb} clutter only")
++            continue
++        # Drop locative/prep phrases naming protected nouns and
++        # bare protected noun phrases; keep the removable target.
++        cleaned = re.sub(
++            r"(?i)\s+\b(?:near|by|beside|behind|under|on|at|from)"
++            r"\s+(?:the\s+|a\s+)?" + _PROTECTED_NOUN + r"\b",
++            "", part)
++        cleaned = re.sub(
++            r"(?i)\b(?:the\s+|a\s+)?" + _PROTECTED_NOUN +
++            r"\b\s*(?:and\s+)?", "", cleaned)
++        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
++        cleaned = re.sub(r"(?i)\s+and$", "", cleaned)
++        out.append((" " + cleaned) if part.startswith(" ") else cleaned)
++    return "".join(out)
++
+ _REMOVE_BAN = ("柜台", "桌", "椅", "建筑", "招牌", "菜单", "龙",
+                "瀑布", "山", "桥", "树", "窗", "门", "墙", "灯",
+                "counter", "table", "chair", "building", "sign",
+@@ -647,9 +754,8 @@
+         if len(s) < 30:
+             return None
+         if env == "indoor":
+-            s = _INDOOR_BAN_RE.sub("interior light", s)
+-        s = _SLOT_REMOVE_PROTECTED_RE.sub(
+-            r"\1 clutter only", s)
++            s = _scrub_indoor(s)
++        s = _scrub_remove(s)
+         clean_slots.append(s)
+     if len(set(clean_slots)) < 5:
+         return None
+@@ -712,7 +818,7 @@
+     return plan
+ 
+ 
+-def _plan_scene(img, timeout=None):
++def _plan_scene(img, timeout=None, cancel_event=None):
+     """Race planner models on Agnes keys/bases; first valid
+     structured plan wins. .cn first (owner network: .cn通,
+     .com/relay不通, measured 2026-12-26); relay skipped (it
+@@ -729,24 +835,32 @@
+     if not bases:
+         return None
+     deadline = time.monotonic() + timeout
+-    # Race models x bases in parallel: sequential base fallback
+-    # measured 7.8s when .cn stalled before .com answered;
+-    # first valid plan wins, chat quota is cheap/free.
+-    fns = []
++    # Staggered race (Pickle seq1794): firing 2 models x 2 bases
++    # at t0 double-hits the .cn chat endpoint and stacks 429s on
++    # top of image-gen traffic. Primary model on .cn at t0,
++    # backup model +.cn at 1.2s, other bases at 3s/4s; a route
++    # whose sibling already won never fires. Cancel wakes early.
++    routes = []
+     for i, model in enumerate(PLAN_MODELS[:2]):
+         for j, base in enumerate(bases):
+-            key = prov.keys[(i + j) % len(prov.keys)]
+-            def _fn(model=model, key=key, base=base):
+-                left = deadline - time.monotonic()
+-                if left <= 0.5:
+-                    raise TimeoutError("planner timeout")
+-                plan = _plan_call(img, model, key, base, left)
+-                if plan is None:
+-                    raise ValueError("plan parse/validate failed")
+-                return plan
+-            fns.append(_fn)
++            routes.append((j, i, model, base))
++    routes.sort()  # .cn (j=0) first, primary model first
++    fns, delays = [], []
++    for n, (j, i, model, base) in enumerate(routes):
++        key = prov.keys[(i + j) % len(prov.keys)]
++        def _fn(model=model, key=key, base=base):
++            left = deadline - time.monotonic()
++            if left <= 0.5:
++                raise TimeoutError("planner timeout")
++            plan = _plan_call(img, model, key, base, left)
++            if plan is None:
++                raise ValueError("plan parse/validate failed")
++            return plan
++        fns.append(_fn)
++        delays.append((0.0, 1.2, 3.0, 4.0)[min(n, 3)])
+     try:
+-        return _race_first(fns, max_wait=timeout)
++        return _race_first(fns, max_wait=timeout, delays=delays,
++                           cancel_event=cancel_event)
+     except Exception:
+         return None
+ 
+@@ -819,6 +933,13 @@
+             "off", "0", "none")
+         self._plan = None
+         self._plan_done = threading.Event()
++        # Pickle seq1794: once slot wait times out (or job is
++        # cancelled) the plan is aborted; a late worker result
++        # must be discarded, never written over the fallback the
++        # first round actually ran with. _plan_lock serializes
++        # worker commit vs timeout abort + meta plan writes.
++        self._plan_aborted = False
++        self._plan_lock = threading.Lock()
+         os.makedirs(workdir, exist_ok=True)
+         self.lock = threading.Lock()
+         # Per-slot single-flight (Cue seq1367): a second redraw of a
+@@ -1231,30 +1352,40 @@
+     def _plan_worker(self):
+         t0 = time.monotonic()
+         try:
+-            plan = _plan_scene(self.base)
++            plan = _plan_scene(self.base,
++                               cancel_event=self.cancel_event)
+         except Exception:
+             plan = None
+         ms = int((time.monotonic() - t0) * 1000)
+-        if plan:
+-            self._plan = plan
+-            self.meta["plan"] = {
+-                "status": "ok", "ms": ms,
+-                "model": plan.get("model"),
+-                "endpoint": plan.get("endpoint"),
+-                "env": plan["env"], "scene": plan["scene"],
+-                "light": plan["light"],
+-                "elements": plan["elements"],
+-                "add_ok": plan["add_ok"],
+-                "remove_ok": plan["remove_ok"],
+-                "forbid": plan["forbid"],
+-                "slots": plan["slots"]}
+-            for i, txt in enumerate(plan["slots"]):
+-                self.meta["slots"][i]["plan_shot"] = txt
+-        else:
+-            self.meta["plan"] = {
+-                "status": "fallback", "ms": ms,
+-                "note": "规划超时/失败，退回规定五变体"}
+-        self._plan_done.set()
++        with self._plan_lock:
++            if self._plan_aborted:
++                # Late arrival after slot wait gave up: discard.
++                # First round ran fixed variants; meta/UI and
++                # later redraws must stay consistent with that.
++                self._plan_done.set()
++                return
++            if plan:
++                self._plan = plan
++                with self.lock:
++                    self.meta["plan"] = {
++                        "status": "ok", "ms": ms,
++                        "model": plan.get("model"),
++                        "endpoint": plan.get("endpoint"),
++                        "env": plan["env"], "scene": plan["scene"],
++                        "light": plan["light"],
++                        "elements": plan["elements"],
++                        "add_ok": plan["add_ok"],
++                        "remove_ok": plan["remove_ok"],
++                        "forbid": plan["forbid"],
++                        "slots": plan["slots"]}
++                    for i, txt in enumerate(plan["slots"]):
++                        self.meta["slots"][i]["plan_shot"] = txt
++            else:
++                with self.lock:
++                    self.meta["plan"] = {
++                        "status": "fallback", "ms": ms,
++                        "note": "规划超时/失败，退回规定五变体"}
++            self._plan_done.set()
+         self._persist_meta()
+ 
+     def _locked_weather(self, shot):
+@@ -1987,7 +2118,19 @@
+             # planner measured 2.5-3.5s; slots start with
+             # bespoke shots when it lands, fixed variants when
+             # it does not (never blocks generation).
+-            self._plan_done.wait(PLAN_WAIT_S + 1)
++            _wait_end = time.monotonic() + PLAN_WAIT_S + 1
++            while not self._plan_done.wait(0.2):
++                if (self.cancel_event.is_set()
++                        or time.monotonic() >= _wait_end):
++                    with self._plan_lock:
++                        if not self._plan_done.is_set():
++                            self._plan_aborted = True
++                            with self.lock:
++                                self.meta["plan"] = {
++                                    "status": "fallback",
++                                    "note": "规划超时/取消，退回规定五变体"}
++                            self._plan_done.set()
++                    break
+         elif self.plan_enabled:
+             self.meta["plan"] = {"status": "off",
+                                  "note": "mock 离线不规划"}
