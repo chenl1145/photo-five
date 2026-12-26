@@ -10,7 +10,7 @@ html = app.PAGE
 src = open("app.py", encoding="utf-8").read()
 for tok in ("g" + "lmInput", "g" + "lmSave", "/api/" + "g" + "lm-key"):
     assert tok not in src and tok not in html, tok
-assert open("VERSION").read().strip() == "2026.12.26.32"
+assert open("VERSION").read().strip() == "2026.12.26.33"
 
 img = Image.new("RGB", (64, 64), (10, 20, 30))
 job = app.FusionJob("v32", tempfile.mkdtemp(), "locked")
@@ -37,7 +37,8 @@ verdict = {"checks": {k: {"result": "pass", "confidence": 0.9,
 
 
 def fake_chat(imgs, prompt, model, key, base, timeout,
-              max_tokens=1800, temperature=0.6, max_side=768):
+              max_tokens=1800, temperature=0.6, max_side=768,
+              extra=None, stream=False):
     seen.update(model=model, base=base)
     return json.dumps(verdict)
 

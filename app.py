@@ -577,13 +577,153 @@ def _race_first(fns, max_wait=45.0, delays=None, cancel_event=None):
 # Runs parallel with clean/DETR; slots wait at most PLAN_WAIT_S,
 # timeout/failure falls back to the fixed five variants and never
 # blocks generation. Model: Agnes chat vision on the SAME keys /
-# .cn-reachable endpoint as image gen (measured 2026-12-26:
-# agnes-3.0-flash indoor 3.5s / outdoor 2.5s, env judged right;
-# agnes-2.5-flash 4.1/7.7s raced as backup, first valid wins).
-PLAN_WAIT_S = float(os.environ.get("PHOTO_FIVE_PLAN_WAIT_S", "8"))
+# .cn-reachable endpoint as image gen.
+# .33 free-strongest judge combo (measured 2026-12-26 on 7 hard
+# bases): agnes-3.0-flash thinking (budget_tokens=2048) +
+# temperature 0.2 + image long side 1280 + max_tokens 8192 +
+# stream judged env 7/7 (previous combo 6/7), median 14.7s,
+# cap ~21s; the same call WITHOUT the thinking extra is the
+# fast variant (~5.6s, no reasoning_content). Design: t0 dual
+# fire thinking + fast on DIFFERENT keys. Thinking valid within
+# the 22s window always wins. Fast valid first is HELD, not used
+# at once: wait for thinking until the soft deadline (20s from
+# t0 -- median is 14.7s so most thinking returns well before
+# it; 20s still catches the ~21s tail, verified 2026-12-26
+# when a 16s soft cut a slow atrium thinking and the held fast
+# judged semi) or fast_arrival+2s if fast arrived after the
+# soft deadline, capped at 22s. Typical plan time = thinking
+# arrival (~15s, parallel with clean/DETR); the full window is
+# only spent when thinking hangs/fails silently.
+# Thinking error -> held fast used immediately. Both primaries
+# error -> backup fires at once; otherwise the backup only
+# fires at +6s if nothing valid yet. agnes-2.5-flash stays as
+# that delayed backup ONLY: older generation, retirement risk
+# (may be withdrawn / degraded without notice), never primary.
+PLAN_WAIT_S = float(os.environ.get("PHOTO_FIVE_PLAN_WAIT_S", "22"))
+PLAN_THINK_SOFT_S = float(os.environ.get(
+    "PHOTO_FIVE_PLAN_THINK_SOFT_S", "20"))
 PLAN_MODELS = [m.strip() for m in os.environ.get(
     "PHOTO_FIVE_PLAN_MODELS",
     "agnes-3.0-flash,agnes-2.5-flash").split(",") if m.strip()]
+JUDGE_THINK_EXTRA = {"thinking": {"type": "enabled",
+                                  "budget_tokens": 2048}}
+JUDGE_MAX_SIDE = 1280
+JUDGE_MAX_TOKENS = 8192
+
+
+def _judge_extra(model):
+    """Thinking extra only for the measured model; an unknown /
+    older model gets a plain call rather than an untested field
+    (presence of the thinking key is what switches reasoning
+    on -- verified 2026-12-26: no extra = 0 reasoning chars)."""
+    if model == "agnes-3.0-flash":
+        return dict(JUDGE_THINK_EXTRA)
+    return None
+
+
+def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
+    """Preferred-result race for judge calls (.33).
+
+    routes: [{fn, prio, delay, label}] prio 0=thinking
+    (preferred), 1=fast, 2=delayed backup. Thinking valid ->
+    return at once. Fallback valid first -> held until thinking
+    resolves, soft_wait from t0, or fallback+2s (later of the
+    two), capped at max_wait. Delayed routes (backup / other
+    base) skip firing if any valid result is already held, and
+    fire early if every prio<2 route already errored.
+    Returns (result, label); raises on all-fail / timeout /
+    cancel. Losers are daemon threads, abandoned."""
+    t0 = time.monotonic()
+    deadline = t0 + max_wait
+    soft_deadline = t0 + min(soft_wait, max_wait)
+    cond = threading.Condition()
+    results = {}   # prio -> (t_arrival, result, label)
+    errors = []
+    done = set()   # route indexes finished (ok or error)
+    primary = [i for i, r in enumerate(routes) if r["prio"] < 2]
+
+    def _w(i, fn):
+        try:
+            r = fn()
+            with cond:
+                results.setdefault(
+                    routes[i]["prio"],
+                    (time.monotonic(), r, routes[i]["label"]))
+        except Exception as e:  # noqa: BLE001
+            with cond:
+                errors.append(e)
+        finally:
+            with cond:
+                done.add(i)
+                cond.notify_all()
+
+    def _delayed(i, fn, delay):
+        end = time.monotonic() + delay
+        while time.monotonic() < end:
+            with cond:
+                if results:
+                    done.add(i)
+                    cond.notify_all()
+                    return
+                if primary and all(j in done for j in primary):
+                    break  # both primaries errored: fire now
+            if cancel_event is not None and cancel_event.is_set():
+                with cond:
+                    done.add(i)
+                    cond.notify_all()
+                return
+            time.sleep(0.05)
+        with cond:
+            if results or (cancel_event is not None
+                           and cancel_event.is_set()):
+                done.add(i)
+                cond.notify_all()
+                return
+        _w(i, fn)
+
+    for i, r in enumerate(routes):
+        target = _delayed if r.get("delay") else _w
+        args = (i, r["fn"], r["delay"]) if r.get("delay") \
+            else (i, r["fn"])
+        threading.Thread(target=target, args=args,
+                         daemon=True).start()
+    with cond:
+        while True:
+            if 0 in results:
+                return results[0][1], results[0][2]
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("judge race cancelled")
+            fallback = results.get(1) or results.get(2)
+            thinking_done = any(
+                routes[i]["prio"] == 0 and i in done
+                for i in range(len(routes)))
+            if fallback and thinking_done:
+                return fallback[1], fallback[2]
+            now = time.monotonic()
+            if fallback:
+                # Fast before soft deadline: wait to soft.
+                # Fast after it (thinking also slow): short
+                # 2s grace only, capped at the hard window.
+                wait_until = soft_deadline \
+                    if fallback[0] <= soft_deadline else min(
+                        deadline, fallback[0] + 2.0)
+                if now >= wait_until:
+                    return fallback[1], fallback[2]
+            if len(done) >= len(routes):
+                if fallback:
+                    return fallback[1], fallback[2]
+                for e in errors:
+                    if _is_429(e):
+                        raise e
+                if errors:
+                    raise errors[0]
+                raise TimeoutError("judge race: no route ran")
+            if now >= deadline:
+                if fallback:
+                    return fallback[1], fallback[2]
+                raise TimeoutError(
+                    f"judge race exceeded {max_wait}s")
+            cond.wait(0.05)
 PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
 
 
@@ -1113,9 +1253,15 @@ def _plan_parse_text(txt):
 
 
 def _vision_chat(imgs, prompt, model, key, base, timeout,
-                 max_tokens=1800, temperature=0.6, max_side=768):
+                 max_tokens=1800, temperature=0.6, max_side=768,
+                 extra=None, stream=False):
     """One Agnes chat-vision call, 1..n images. Returns text.
-    Shared by planner (.23) and visual review gate (.25)."""
+    Shared by planner (.23) and visual review gate (.25).
+    .33: extra merges into the payload (thinking switch; core
+    fields below win, extra cannot hijack model/messages);
+    stream=True parses SSE, concatenating delta.content and
+    ignoring reasoning_content, with a plain-JSON fallback if
+    an endpoint answers non-SSE despite stream=true."""
     import base64 as _b64
     import urllib.request as _ur
     from providers import _urlopen as _p_urlopen
@@ -1129,24 +1275,69 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
                + _b64.b64encode(buf.getvalue()).decode())
         content.append({"type": "image_url",
                         "image_url": {"url": uri}})
-    payload = {
+    payload = dict(extra or {})
+    payload.update({
         "model": model, "max_tokens": max_tokens,
         "temperature": temperature,
-        "messages": [{"role": "user", "content": content}]}
+        "messages": [{"role": "user", "content": content}]})
+    if stream:
+        payload["stream"] = True
     body = json.dumps(payload).encode()
+    headers = {"Authorization": "Bearer " + key,
+               "Content-Type": "application/json"}
+    if stream:
+        headers["Accept"] = "text/event-stream"
     req = _ur.Request(
         base.rstrip("/") + "/chat/completions", data=body,
-        headers={"Authorization": "Bearer " + key,
-                 "Content-Type": "application/json"})
+        headers=headers)
+    if not stream:
+        with _p_urlopen(req, timeout) as resp:
+            d = json.loads(resp.read(2_000_000))
+        return d["choices"][0]["message"]["content"]
+    parts, plain, total = [], [], 0
+    deadline = time.monotonic() + timeout
     with _p_urlopen(req, timeout) as resp:
-        d = json.loads(resp.read(2_000_000))
-    return d["choices"][0]["message"]["content"]
+        for raw in resp:
+            total += len(raw)
+            if total > 8_000_000:
+                raise ValueError("vision stream too large")
+            if time.monotonic() > deadline:
+                raise TimeoutError("vision stream timeout")
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            if not line.startswith("data:"):
+                plain.append(line)
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                d = json.loads(data)
+            except Exception:
+                continue
+            choice = (d.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            text = delta.get("content")
+            if not text:
+                text = (choice.get("message") or {}).get(
+                    "content")
+            if text:
+                parts.append(text)
+            # reasoning_content deliberately ignored (.33)
+    if parts:
+        return "".join(parts)
+    if plain:  # endpoint ignored stream=true, answered JSON
+        d = json.loads("".join(plain))
+        return d["choices"][0]["message"]["content"]
+    raise ValueError("vision stream: no content")
 
 
-def _plan_call(img, model, key, base, timeout):
+def _plan_call(img, model, key, base, timeout, extra=None):
     plan = _plan_parse_text(_vision_chat(
         [img], _PLAN_PROMPT, model, key, base, timeout,
-        max_tokens=1800, temperature=0.6))
+        max_tokens=JUDGE_MAX_TOKENS, temperature=0.2,
+        max_side=JUDGE_MAX_SIDE, extra=extra, stream=True))
     if plan is not None:
         plan["model"] = model
         plan["endpoint"] = urlparse(base).hostname
@@ -1160,7 +1351,15 @@ def _plan_call(img, model, key, base, timeout):
 # one auto redraw with a fix sentence; still bad -> needs_review.
 # Timeout/error -> unverified, shown in UI, never silent, never
 # blocks the group (fail-open by spec, unlike face gate).
-REVIEW_WAIT_S = float(os.environ.get("PHOTO_FIVE_REVIEW_WAIT_S", "10"))
+# .33: same judge combo as planner (thinking+1280+stream,
+# temperature 0) dual-fired with the fast variant; window
+# widened 10s -> 22s with a 16s soft deadline. Reviews run
+# in-slot parallel with sibling generation (semaphore 3) and
+# inside the auto-redraw budget, so the held-fast rule caps
+# the typical tail at the soft deadline, not the full window.
+REVIEW_WAIT_S = float(os.environ.get("PHOTO_FIVE_REVIEW_WAIT_S", "22"))
+REVIEW_THINK_SOFT_S = float(os.environ.get(
+    "PHOTO_FIVE_REVIEW_THINK_SOFT_S", "16"))
 REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
@@ -1302,10 +1501,16 @@ def _review_parse_text(txt):
 
 
 def _plan_scene(img, timeout=None, cancel_event=None):
-    """Race planner models on Agnes keys/bases; first valid
-    structured plan wins. .cn first (owner network: .cn通,
-    .com/relay不通, measured 2026-12-26); relay skipped (it
-    forwards image gen only). None on any failure/timeout."""
+    """Judge race (.33): t0 dual fire agnes-3.0-flash thinking
+    + fast (no thinking extra) on different keys, .cn first
+    (owner network: .cn通, .com/relay不通, measured
+    2026-12-26; relay skipped, it forwards image gen only).
+    Thinking valid in-window wins; fast held to the soft
+    deadline (see PLAN_WAIT_S design note); agnes-2.5-flash
+    delayed backup (+6s, retirement risk, never primary) and
+    a .com fast hedge (+10s) fire only if nothing valid yet,
+    or at once if both primaries errored. None on any
+    failure/timeout -> fixed five variants."""
     if PLAN_FN is not None:
         return _validate_plan(PLAN_FN(img))
     if timeout is None:
@@ -1318,34 +1523,48 @@ def _plan_scene(img, timeout=None, cancel_event=None):
     if not bases:
         return None
     deadline = time.monotonic() + timeout
-    # Staggered race (Pickle seq1794): firing 2 models x 2 bases
-    # at t0 double-hits the .cn chat endpoint and stacks 429s on
-    # top of image-gen traffic. Primary model on .cn at t0,
-    # backup model +.cn at 1.2s, other bases at 3s/4s; a route
-    # whose sibling already won never fires. Cancel wakes early.
-    routes = []
-    for i, model in enumerate(PLAN_MODELS[:2]):
-        for j, base in enumerate(bases):
-            routes.append((j, i, model, base))
-    routes.sort()  # .cn (j=0) first, primary model first
-    fns, delays = [], []
-    for n, (j, i, model, base) in enumerate(routes):
-        key = prov.keys[(i + j) % len(prov.keys)]
-        def _fn(model=model, key=key, base=base):
+    model = PLAN_MODELS[0]
+    keys = prov.keys
+
+    def _mk(m, key, base, extra):
+        def _fn():
             left = deadline - time.monotonic()
             if left <= 0.5:
                 raise TimeoutError("planner timeout")
-            plan = _plan_call(img, model, key, base, left)
+            plan = _plan_call(img, m, key, base, left,
+                              extra=extra)
             if plan is None:
                 raise ValueError("plan parse/validate failed")
             return plan
-        fns.append(_fn)
-        delays.append((0.0, 1.2, 3.0, 4.0)[min(n, 3)])
+        return _fn
+
+    routes = [
+        {"fn": _mk(model, keys[0], bases[0],
+                   _judge_extra(model)),
+         "prio": 0, "delay": 0.0, "label": "thinking"},
+        {"fn": _mk(model, keys[1 % len(keys)], bases[0], None),
+         "prio": 1, "delay": 0.0, "label": "fast"},
+    ]
+    if len(PLAN_MODELS) > 1:
+        routes.append(
+            {"fn": _mk(PLAN_MODELS[1],
+                       keys[2 % len(keys)], bases[0], None),
+             "prio": 2, "delay": 6.0,
+             "label": "backup-" + PLAN_MODELS[1]})
+    if len(bases) > 1:
+        routes.append(
+            {"fn": _mk(model, keys[0], bases[1], None),
+             "prio": 1, "delay": 10.0, "label": "fast-alt-base"})
+    soft = PLAN_THINK_SOFT_S * timeout / PLAN_WAIT_S \
+        if PLAN_WAIT_S else timeout
     try:
-        return _race_first(fns, max_wait=timeout, delays=delays,
-                           cancel_event=cancel_event)
+        plan, label = _race_judge(
+            routes, max_wait=timeout, soft_wait=soft,
+            cancel_event=cancel_event)
     except Exception:
         return None
+    plan["judge"] = label
+    return plan
 
 
 # Indoor common block: replaces the sky/weather common when the
@@ -1877,6 +2096,7 @@ class FusionJob:
                     self.meta["plan"] = {
                         "status": "ok", "ms": ms,
                         "model": plan.get("model"),
+                        "judge": plan.get("judge"),
                         "endpoint": plan.get("endpoint"),
                         "env": plan["env"], "scene": plan["scene"],
                         "light": plan["light"],
@@ -1950,18 +2170,22 @@ class FusionJob:
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
-                routes = [(PLAN_MODELS[0],
-                           prov.keys[i % len(prov.keys)],
-                           bases[0], 0.0)]
-                def _mk(model, key, base):
+                # .33 dual fire like planner: thinking (temp 0,
+                # 1280, stream) + fast on different keys;
+                # 2.5-flash delayed backup (+8s, retirement
+                # risk) only if nothing valid yet.
+                def _mk(model, key, base, extra):
                     def _fn():
                         lft = deadline - time.monotonic()
                         if lft <= 0.5:
                             raise TimeoutError("review timeout")
                         txt = _vision_chat(
                             [base_img, out_img], prompt, model,
-                            key, base, lft, max_tokens=600,
-                            temperature=0, max_side=896)
+                            key, base, lft,
+                            max_tokens=JUDGE_MAX_TOKENS,
+                            temperature=0,
+                            max_side=JUDGE_MAX_SIDE,
+                            extra=extra, stream=True)
                         v = _review_parse_text(txt)
                         if v is None:
                             raise ValueError(
@@ -1971,11 +2195,30 @@ class FusionJob:
                             urlparse(base).hostname
                         return v
                     return _fn
-                verdict = _race_first(
-                    [_mk(m, k, b) for m, k, b, _d in routes],
-                    max_wait=left,
-                    delays=[r[3] for r in routes],
+                _m = PLAN_MODELS[0]
+                _k = prov.keys
+                routes = [
+                    {"fn": _mk(_m, _k[i % len(_k)], bases[0],
+                               _judge_extra(_m)),
+                     "prio": 0, "delay": 0.0,
+                     "label": "thinking"},
+                    {"fn": _mk(_m, _k[(i + 1) % len(_k)],
+                               bases[0], None),
+                     "prio": 1, "delay": 0.0, "label": "fast"},
+                ]
+                if len(PLAN_MODELS) > 1:
+                    routes.append(
+                        {"fn": _mk(PLAN_MODELS[1],
+                                   _k[(i + 2) % len(_k)],
+                                   bases[0], None),
+                         "prio": 2, "delay": 8.0,
+                         "label": "backup-" + PLAN_MODELS[1]})
+                _soft = REVIEW_THINK_SOFT_S * left / REVIEW_WAIT_S \
+                    if REVIEW_WAIT_S else left
+                verdict, _label = _race_judge(
+                    routes, max_wait=left, soft_wait=_soft,
                     cancel_event=self.cancel_event)
+                verdict["judge"] = _label
             finally:
                 _REVIEW_SEM.release()
             verdict["ms"] = int((time.monotonic() - t0) * 1000)
@@ -2477,6 +2720,7 @@ class FusionJob:
                         slot["visual_gate_detail"] = {
                             "checks": _verdict["checks"],
                             "model": _verdict.get("model"),
+                            "judge": _verdict.get("judge"),
                             "endpoint": _verdict.get("endpoint")}
                         for _code in (_visual_hard
                                       + _verdict["uncertain"]):

@@ -260,8 +260,30 @@ stand_zones（已有可站/坐/靠/走区域：电梯里/门前、长椅、
 里/长椅坐/桥上走）判合理不误杀。硬不合格自动重抽一次
 （换变体+修正句），仍不合格标 needs_review；uncertain 标
 needs_review 不重抽；超时/失败标「视觉未验」放行不静默、
-不拖整组（信号量 3、预算 10s，PHOTO_FIVE_REVIEW=off 可关）。
+不拖整组（信号量 3、预算见 .33，PHOTO_FIVE_REVIEW=off 可关）。
 
 ## .32（2026-12-26，主人令取消第三方判断竞速）
 
 场景规划与出图复核只走 Agnes：界面填 key 框与对应接口、竞速路由与相关常量全部移除，规划等待回到 PLAN_WAIT_S（默认 8s）、复核预算回到 REVIEW_WAIT_S（默认 10s），底图不再发往第三方判断服务。保存代理时 .env 一律收紧为 0600（.31 修复保留）。
+
+## .33（2026-12-26，免费最强判断组合）
+
+7 张难图实测：`agnes-3.0-flash` 开 thinking
+（`{"thinking":{"type":"enabled","budget_tokens":2048}}`）+
+temperature 规划 0.2 / 复核 0 + 图长边 1280 + max_tokens 8192 +
+stream，env 判断 7/7（旧组合 6/7），中位 14.7s、上限约 21s；
+同调用不带 thinking extra 即快版约 5.6s（无 reasoning）。
+规划与复核都 t0 双发 thinking 版与快版（不同 key、.cn 优先）：
+thinking 在 22s 窗口内有效必用；快版先到先扣住，等 thinking 到
+软截止 20s（中位 14.7s 多数提前返回、20s 兜住约 21s 长尾；
+16s 软截止实测切掉过慢中庭 thinking、快版误判 semi）为止，
+快版晚于软截止才到只再短等
+2s、封顶 22s；thinking 报错立即用扣住的快版。典型规划耗时=thinking 到达（约 15s）与 clean/DETR 并行、
+复核软截止 16s 与同组生图并行（信号量 3），
+不拖整组；22s 封顶只在快版也慢/缺席时触及，超时退规定五变体
+（规划）或标视觉未验（复核）。`agnes-2.5-flash` 只作延迟备份
+（规划 +6s / 复核 +8s、无有效结果才发、双主路全错立即发）：
+旧代模型有退役风险（可能下线/降级），永不作主力。meta 记录
+`judge=thinking|fast|backup-agnes-2.5-flash`。环境变量可调：
+`PHOTO_FIVE_PLAN_WAIT_S` / `PHOTO_FIVE_PLAN_THINK_SOFT_S` /
+`PHOTO_FIVE_REVIEW_WAIT_S` / `PHOTO_FIVE_REVIEW_THINK_SOFT_S`。

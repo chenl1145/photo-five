@@ -15,8 +15,9 @@ for attr in (_g + "_BASE", _g + "_MODEL", _g + "_STAGGER_S",
              "_" + _g.lower() + "_key", "_" + _g.lower() + "_extra",
              "_plan_budget_s", "_save_env_var"):
     assert not hasattr(app, attr), attr
-assert "extra" not in inspect.signature(app._vision_chat).parameters
-assert "extra" not in inspect.signature(app._plan_call).parameters
+# .33: extra is back as the generic Agnes thinking switch only
+assert "extra" in inspect.signature(app._vision_chat).parameters
+assert "stream" in inspect.signature(app._vision_chat).parameters
 
 # planner is Agnes-only: no Agnes -> None even if a stale
 # third-party key env var is still set in the environment
@@ -49,7 +50,7 @@ app._AG = lambda timeout=None: FakeProv2()
 calls = []
 
 
-def fake_call(im, model, key, base, timeout):
+def fake_call(im, model, key, base, timeout, extra=None):
     calls.append((model, base))
     return {"env": "indoor", "scene": "s", "light": "l",
             "elements": [], "stand_zones": [], "forbid_zones": [],
