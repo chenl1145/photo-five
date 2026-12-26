@@ -9,23 +9,32 @@ On Muse, if no env key is set, the registered custom.modelscope connector
 surrogate is used (no real key ever touches this process).
 """
 import base64
+import http.client
 import io
 import json
 import os
+import socket
+import ssl
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
-import threading
+from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageDraw, ImageFilter
 
 
 class ProviderError(Exception):
     def __init__(self, msg, status=None, retryable=False,
-                 quota_exhausted=False):
+                 quota_exhausted=False, kind=None):
         super().__init__(msg)
         self.status = status
         self.retryable = retryable
+        # kind='connect' (TCP/TLS/proxy never established) vs
+        # kind='read' (connected, generation/response timed out):
+        # the batch circuit breaker and hedge policy key off this.
+        self.kind = kind
         # distinguish daily-quota exhaustion (circuit-break the engine
         # for the whole job) from transient rate limiting (seq962)
         low = str(msg).lower()
@@ -39,6 +48,149 @@ def _img_to_data_uri(img, fmt="JPEG", quality=90):
     img.convert("RGB").save(buf, fmt, quality=quality)
     mime = "image/jpeg" if fmt == "JPEG" else "image/png"
     return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _dot_env():
+    env = {}
+    envp = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        for line in open(envp):
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"\'')
+    except OSError:
+        pass
+    return env
+
+
+def resolve_proxy(host=None):
+    """Explicit proxy resolution (2026-12-26, user WinError 10060:
+    Agnes unreachable direct from the user's network).
+
+    PHOTO_FIVE_PROXY (env, else photo-five/.env) overrides;
+    PHOTO_FIVE_PROXY=none forces direct. Otherwise fall back to
+    urllib.request.getproxies() -- environment variables, and on
+    Windows the system/registry proxy when no env var is set --
+    honouring NO_PROXY for the target host. Returns a proxy URL
+    or None. NOTE: plain urllib.request.urlopen already used
+    getproxies() implicitly; what was missing was the .env
+    override and any visibility of which route was taken."""
+    override = os.environ.get("PHOTO_FIVE_PROXY")
+    if override is None:
+        override = _dot_env().get("PHOTO_FIVE_PROXY")
+    if override is not None:
+        override = override.strip()
+        if override.lower() in ("", "none", "direct", "off"):
+            return None
+        return override if "://" in override else "http://" + override
+    proxies = urllib.request.getproxies()
+    proxy = (proxies.get("https") or proxies.get("http")
+             or proxies.get("all"))
+    if proxy and host and urllib.request.proxy_bypass(host):
+        return None
+    return proxy
+
+
+def proxy_display(proxy):
+    """Scheme://host:port only -- never credentials (diagnostics/UI)."""
+    if not proxy:
+        return "direct"
+    u = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    return f"{u.scheme}://{u.hostname}:{u.port or ''}".rstrip(":")
+
+
+def _urlopen(req, timeout):
+    """urlopen with the explicit proxy above (CF and other urllib
+    callers). No proxy -> plain urlopen (system default)."""
+    host = urlparse(req.full_url).hostname
+    proxy = resolve_proxy(host)
+    if not proxy:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return opener.open(req, timeout=timeout)
+
+
+def _proxy_tunnel(proxy, host, port, timeout):
+    """Raw TCP to (host, port) through an http CONNECT or socks5
+    proxy, bounded by timeout. Returns a connected socket."""
+    u = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    phost, pport = u.hostname, u.port or (1080 if u.scheme.startswith("socks") else 8080)
+    raw = socket.create_connection((phost, pport), timeout=timeout)
+    raw.settimeout(timeout)
+    try:
+        if u.scheme in ("socks5", "socks5h"):
+            user = unquote(u.username or "")
+            pw = unquote(u.password or "")
+            raw.sendall(b"\x05\x02\x00\x02" if user else b"\x05\x01\x00")
+            ver, method = raw.recv(2)
+            if method == 0x02:
+                raw.sendall(b"\x01" + bytes([len(user)]) + user.encode()
+                            + bytes([len(pw)]) + pw.encode())
+                if raw.recv(2)[1] != 0:
+                    raise OSError("socks5 auth rejected")
+            elif method != 0x00:
+                raise OSError(f"socks5 no acceptable method {method}")
+            hb = host.encode()
+            raw.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb
+                        + port.to_bytes(2, "big"))
+            head = raw.recv(4)
+            if len(head) < 4 or head[1] != 0:
+                raise OSError(f"socks5 connect rejected {head[1] if len(head)>1 else '?'}")
+            atyp = head[3]
+            if atyp == 1:
+                raw.recv(4)
+            elif atyp == 3:
+                raw.recv(raw.recv(1)[0])
+            elif atyp == 4:
+                raw.recv(16)
+            raw.recv(2)
+        else:  # http/https proxy: CONNECT tunnel
+            lines = [f"CONNECT {host}:{port} HTTP/1.1",
+                     f"Host: {host}:{port}"]
+            if u.username:
+                cred = base64.b64encode(
+                    f"{unquote(u.username)}:{unquote(u.password or '')}"
+                    .encode()).decode()
+                lines.append(f"Proxy-Authorization: Basic {cred}")
+            raw.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            resp = b""
+            while b"\r\n\r\n" not in resp and len(resp) < 65536:
+                chunk = raw.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            status = resp.split(b" ", 2)[1] if b" " in resp else b"?"
+            if status != b"200":
+                raise OSError(f"proxy CONNECT HTTP {status.decode(errors='replace')}")
+    except Exception:
+        raw.close()
+        raise
+    return raw
+
+
+def _tls_connect(host, port, connect_timeout, proxy):
+    """TCP (+proxy tunnel) + TLS handshake, ALL bounded by
+    connect_timeout. This is the connect/read split urllib cannot
+    do: urlopen's single timeout covers connect and every read,
+    so capping it would kill slow-but-valid generation, while
+    leaving it at 55s let a dead route (WinError 10060) burn
+    ~21-42s per attempt, twice with the hedge duplicate."""
+    t0 = time.monotonic()
+    if proxy:
+        raw = _proxy_tunnel(proxy, host, port, connect_timeout)
+    else:
+        raw = socket.create_connection((host, port),
+                                       timeout=connect_timeout)
+    try:
+        raw.settimeout(max(0.5, connect_timeout - (time.monotonic() - t0)))
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        raw.close()
+        raise
+
 
 
 class ModelScopeProvider:
@@ -198,6 +350,7 @@ class CloudflareProvider:
         self.model = model or os.environ.get(
             "PHOTO_FIVE_CF_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
         self.timeout = timeout
+        self.last_diag = None
         self.account = os.environ.get("CF_ACCOUNT_ID", "")
         self.token = os.environ.get("CF_API_TOKEN", "")
         if not (self.account and self.token):
@@ -249,7 +402,7 @@ class CloudflareProvider:
                 headers={"Authorization": "Bearer " + self.token,
                          "Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with _urlopen(req, timeout=20) as r:
                     j = json.loads(r.read().decode("utf-8", "replace"))
             except urllib.error.HTTPError as e:
                 raise ProviderError(
@@ -279,7 +432,8 @@ class CloudflareProvider:
             boxes = [b for part in ex.map(_tile, tiles) for b in part]
         return boxes
 
-    def edit(self, base_img, prompt, seed=None, slot=None):
+    def edit(self, base_img, prompt, seed=None, slot=None,
+             pool_wait_s=8.0):
         if not self.available():
             raise ProviderError(
                 "cloudflare 未启用：无 CF_ACCOUNT_ID/CF_API_TOKEN"
@@ -293,9 +447,18 @@ class CloudflareProvider:
         if scale < 1.0:
             img = img.resize((max(16, int(ow * scale)),
                               max(16, int(oh * scale))), Image.LANCZOS)
-        oscale = min(1.0, 1024 / max(ow, oh))  # no upscale: saves neurons
-        out_w = max(256, min(1024, int(ow * oscale) // 16 * 16))
-        out_h = max(256, min(1024, int(oh * oscale) // 16 * 16))
+        # Output long edge is ALWAYS 1024 (2026-12-26): the old
+        # no-upscale rule returned e.g. 352x256 for a small base,
+        # useless as a fallback next to Agnes 1K. No neuron cost:
+        # output is billed per MP with a 1MP minimum, so a 352px
+        # output already paid the 1MP floor.
+        oscale = 1024 / max(ow, oh)
+        out_w = max(16, min(1024, round(ow * oscale / 16) * 16))
+        out_h = max(16, min(1024, round(oh * oscale / 16) * 16))
+        if ow >= oh:
+            out_w = 1024
+        else:
+            out_h = 1024
         boundary = uuid.uuid4().hex
         buf = io.BytesIO(); img.save(buf, "JPEG", quality=92)
         parts = []
@@ -314,8 +477,9 @@ class CloudflareProvider:
             url, data=b"".join(parts), method="POST",
             headers={"Authorization": "Bearer " + self.token,
                      "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        _t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with _urlopen(req, timeout=self.timeout) as r:
                 data = r.read()
                 ctype = r.headers.get_content_type()
         except urllib.error.HTTPError as e:
@@ -331,17 +495,33 @@ class CloudflareProvider:
                 j = json.loads(data.decode("utf-8", "replace"))
                 b64 = (j.get("result") or {}).get("image") or j.get("image")
                 if b64:
-                    return Image.open(io.BytesIO(
+                    img = Image.open(io.BytesIO(
                         base64.b64decode(b64))).convert("RGB")
+                    self.last_diag = {
+                        "provider": "cloudflare",
+                        "endpoint": "api.cloudflare.com",
+                        "connect_ms": None,
+                        "gen_ms": int((time.monotonic() - _t0) * 1000),
+                        "proxy": proxy_display(
+                            resolve_proxy("api.cloudflare.com")),
+                        "out": list(img.size)}
+                    return img
                 raise ProviderError(f"Cloudflare JSON no image: {str(j)[:300]}")
             except ProviderError:
                 raise
             except Exception as e:
                 raise ProviderError(f"Cloudflare bad JSON: {e}")
         try:
-            return Image.open(io.BytesIO(data)).convert("RGB")
+            img = Image.open(io.BytesIO(data)).convert("RGB")
         except Exception:
             raise ProviderError(f"Cloudflare non-image response: {data[:200]!r}")
+        self.last_diag = {
+            "provider": "cloudflare", "endpoint": "api.cloudflare.com",
+            "connect_ms": None,
+            "gen_ms": int((time.monotonic() - _t0) * 1000),
+            "proxy": proxy_display(resolve_proxy("api.cloudflare.com")),
+            "out": list(img.size)}
+        return img
 
 
 
@@ -364,7 +544,8 @@ class SiliconFlowProvider:
     def available(self):
         return bool(self.key)
 
-    def edit(self, base_img, prompt, seed=None, slot=None):
+    def edit(self, base_img, prompt, seed=None, slot=None,
+             pool_wait_s=8.0):
         if not self.available():
             raise ProviderError("siliconflow 未启用：无 SILICONFLOW_API_KEY"
                                 "（注册+实名需主人拍板）")
@@ -508,6 +689,12 @@ class AgnesProvider:
     # AGNES_PER_KEY_CONCURRENCY), 429 rotates to the next key.
     _sems = {}
     _sems_lock = threading.Lock()
+    # Endpoint probe cache (2026-12-26): first call races .com/.cn
+    # TCP+TLS (no POST, no quota); winner cached process-wide.
+    # Negative result cached briefly so a dead route fails fast
+    # instead of re-probing per slot. Keyed by proxy route.
+    _endpoint_cache = None
+    _endpoint_lock = threading.Lock()
 
     @classmethod
     def _sem(cls, key):
@@ -519,7 +706,16 @@ class AgnesProvider:
             return cls._sems[key]
 
     def __init__(self, timeout=300):
+        # timeout = READ timeout (generation; app passes 55s).
+        # Connect is bounded separately and much shorter -- see
+        # _tls_connect. Do NOT shrink timeout to fix connect
+        # hangs: that mis-kills valid 13-28s generations.
         self.timeout = timeout
+        self.connect_timeout = float(os.environ.get(
+            "AGNES_CONNECT_TIMEOUT", "6"))
+        self.probe_timeout = float(os.environ.get(
+            "AGNES_PROBE_TIMEOUT", "5"))
+        self.last_diag = None
         self.model = "agnes-image-2.1-flash"
         env = dict(os.environ)
         envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -547,7 +743,8 @@ class AgnesProvider:
     def available(self):
         return bool(self.key)
 
-    def edit(self, base_img, prompt, seed=None, slot=None):
+    def edit(self, base_img, prompt, seed=None, slot=None,
+             pool_wait_s=8.0):
         if not self.available():
             raise ProviderError("agnes 未启用：无 AGNES_API_KEY")
         n = len(self.keys)
@@ -561,7 +758,7 @@ class AgnesProvider:
         # semaphore wait across all keys is now <=8s; saturated
         # pool raises retryable and the caller falls back to
         # Cloudflare instead of waiting out a hang.
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + pool_wait_s
         for off in range(n):
             key = self.keys[(start + off) % n]
             sem = self._sem(key)
@@ -575,7 +772,12 @@ class AgnesProvider:
                 wait = min(3.0, remaining) if off < n - 1 else remaining
                 acquired = sem.acquire(timeout=wait)
             if not acquired:
-                if off < n - 1 and time.monotonic() < deadline:
+                # Deadline bounds WAITING only (Cue seq1738): after it
+                # expires, keep scanning the remaining keys
+                # non-blocking -- a later free key must still be
+                # taken instead of wrongly falling back to CF. Only
+                # when every key was probed and busy is it saturated.
+                if off < n - 1:
                     continue
                 raise ProviderError(
                     "Agnes key pool saturated (all keys busy)",
@@ -621,51 +823,194 @@ class AgnesProvider:
             "ratio": f"{ratio[0]}:{ratio[1]}",
             "extra_body": {"image": [_img_to_data_uri(up, quality=85)]},
         }).encode()
-        last = None
-        _t0 = time.time()
-        for base in self.bases:
-            req = urllib.request.Request(
-                base + "/images/generations", data=body, method="POST",
-                headers={"Content-Type": "application/json",
-                         "Authorization": "Bearer " + key})
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    resp = json.loads(r.read().decode("utf-8", "replace"))
-                break
-            except urllib.error.HTTPError as e:
-                msg = e.read().decode("utf-8", "replace")[:400]
-                last = ProviderError(f"Agnes HTTP {e.code}: {msg}",
-                                     status=e.code,
-                                     retryable=e.code in (429, 500, 502,
-                                                          503, 504))
-                if e.code in (400, 401, 403, 429):
-                    raise last  # 429: pool rotates key at once, no .cn retry on same key
-            except Exception as e:
-                last = ProviderError(f"Agnes network: {e}", retryable=True)
-                # Long-tail truncation (owner video 2026-12-25:
-                # slot running 253s): a hung .com attempt must
-                # NOT then burn another full timeout on .cn.
-                # Only quick connection failures try base 2;
-                # slow failures raise so hedge/pool redraws on
-                # another key.
-                # .cn measured 2026-12-26: connection closed
-                # after 11.9s with no response. Only an instant
-                # .com refusal (<5s) is worth a .cn try; anything
-                # slower raises so hedge/pool redraws on .com
-                # with another key instead of burning ~12s more.
-                if time.time() - _t0 > 5:
-                    raise last
-        else:
-            raise last or ProviderError("Agnes unreachable")
+        # Connect/read split + endpoint race (2026-12-26, user
+        # .13 screenshot: every slot 80-90s, WinError 10060 ->
+        # CF fallback). Root cause chain: urlopen timeout=55
+        # covered connect too, a dead .com route burned the OS
+        # connect timeout (~21-42s on Windows), the hedge
+        # duplicate at 35s burned it again, and the old
+        # ">5s slow failure: do not try .cn" rule skipped the
+        # one endpoint that might work from the user's network.
+        # Now: probe races .com/.cn (TCP+TLS only, 5s, cached),
+        # connect capped at connect_timeout (6s), read/generation
+        # keeps the full self.timeout (55s from app). A connect
+        # failure therefore surfaces in <=~6s and the caller
+        # falls back / circuit-breaks instead of stacking
+        # 35s-hedge + second connect timeout.
+        last_connect_err = None
+        for attempt in range(2):
+            base, sock, connect_ms, proxy = self._pick_endpoint()
+            host = urlparse(base).hostname
+            path = urlparse(base).path + "/images/generations"
+            if sock is None:
+                t_c = time.monotonic()
+                try:
+                    sock = _tls_connect(host, 443,
+                                        self.connect_timeout, proxy)
+                except Exception as e:
+                    last_connect_err = e
+                    self._invalidate_endpoint(base)
+                    self.last_diag = {
+                        "provider": "agnes", "endpoint": host,
+                        "connect_ms": int((time.monotonic() - t_c) * 1000),
+                        "gen_ms": None,
+                        "proxy": proxy_display(proxy),
+                        "error": f"connect: {e}"}
+                    if attempt == 0:
+                        continue  # re-probe: the other endpoint may work
+                    raise ProviderError(
+                        f"Agnes connect failed ({host} via "
+                        f"{proxy_display(proxy)}): {e}",
+                        retryable=True, kind="connect")
+                connect_ms = int((time.monotonic() - t_c) * 1000)
+            break
+        sock.settimeout(self.timeout)  # read/generation budget
+        conn = http.client.HTTPSConnection(host, timeout=self.timeout)
+        conn.sock = sock
+        t_g = time.monotonic()
+        try:
+            conn.request("POST", path, body=body, headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key})
+            r = conn.getresponse()
+            raw_resp = r.read()
+            status = r.status
+        except Exception as e:
+            self.last_diag = {
+                "provider": "agnes", "endpoint": host,
+                "connect_ms": connect_ms,
+                "gen_ms": int((time.monotonic() - t_g) * 1000),
+                "proxy": proxy_display(proxy),
+                "error": f"read: {e}"}
+            raise ProviderError(f"Agnes network: {e}",
+                                retryable=True, kind="read")
+        finally:
+            conn.close()
+        gen_ms = int((time.monotonic() - t_g) * 1000)
+        self.last_diag = {
+            "provider": "agnes", "endpoint": host,
+            "connect_ms": connect_ms, "gen_ms": gen_ms,
+            "proxy": proxy_display(proxy), "status": status}
+        print(f"[agnes] endpoint={host} proxy={proxy_display(proxy)} "
+              f"connect_ms={connect_ms} gen_ms={gen_ms} "
+              f"status={status}", file=sys.stderr)
+        if status >= 400:
+            msg = raw_resp.decode("utf-8", "replace")[:400]
+            raise ProviderError(
+                f"Agnes HTTP {status}: {msg}", status=status,
+                retryable=status in (429, 500, 502, 503, 504))
+        try:
+            resp = json.loads(raw_resp.decode("utf-8", "replace"))
+        except Exception as e:
+            raise ProviderError(f"Agnes bad JSON: {e}", retryable=True)
         item = (resp.get("data") or [{}])[0]
         if item.get("b64_json"):
             raw = base64.b64decode(item["b64_json"])
         elif item.get("url"):
-            with urllib.request.urlopen(item["url"], timeout=30) as rr:
+            with _urlopen(urllib.request.Request(item["url"]),
+                          timeout=30) as rr:
                 raw = rr.read(32 * 1024 * 1024)
         else:
             raise ProviderError(f"Agnes no image: {str(resp)[:300]}")
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        self.last_diag["out"] = list(img.size)
+        return img
+
+    def _invalidate_endpoint(self, base):
+        with AgnesProvider._endpoint_lock:
+            c = AgnesProvider._endpoint_cache
+            if c and c.get("base") == base:
+                AgnesProvider._endpoint_cache = None
+
+    def _pick_endpoint(self):
+        """Return (base, sock_or_None, connect_ms, proxy).
+
+        Cached winner -> (base, None, cached_ms, proxy), caller
+        connects fresh. No cache -> race TCP+TLS probes to all
+        bases (no POST, no quota burned), first success wins and
+        its socket is handed over for the real request; losers
+        are closed. All fail within probe_timeout -> ProviderError
+        kind='connect' immediately (caller falls back to CF /
+        circuit-breaks), negative-cached for 120s. The probe lock
+        serializes the five concurrent first slots into one race.
+        """
+        proxy = resolve_proxy(urlparse(self.bases[0]).hostname)
+        route = proxy_display(proxy)
+        with AgnesProvider._endpoint_lock:
+            c = AgnesProvider._endpoint_cache
+            if c and c.get("route") == route:
+                age = time.monotonic() - c["ts"]
+                if c["ok"] and age < 1800:
+                    return c["base"], None, c["connect_ms"], proxy
+                if not c["ok"] and age < 120:
+                    raise ProviderError(
+                        f"Agnes endpoints unreachable (cached probe, "
+                        f"via {route}): {c['error']}",
+                        retryable=True, kind="connect")
+            results = {}
+            lock = threading.Lock()
+            done = threading.Event()
+            cancelled = threading.Event()
+
+            def probe(base):
+                host = urlparse(base).hostname
+                t0 = time.monotonic()
+                try:
+                    sock = _tls_connect(host, 443,
+                                        self.probe_timeout, proxy)
+                except Exception as e:
+                    with lock:
+                        results[base] = (None, None, e)
+                        if len(results) == len(self.bases):
+                            done.set()
+                    return
+                ms = int((time.monotonic() - t0) * 1000)
+                with lock:
+                    if cancelled.is_set() or any(
+                            v[0] is not None for v in results.values()):
+                        sock.close()  # loser / abandoned
+                        results.setdefault(base, (None, ms, "superseded"))
+                    else:
+                        results[base] = (sock, ms, None)
+                        done.set()
+
+            threads = [threading.Thread(target=probe, args=(b,),
+                                         daemon=True)
+                       for b in self.bases]
+            for t in threads:
+                t.start()
+            done.wait(self.probe_timeout + 0.25)
+            with lock:
+                winner = next((b for b, v in results.items()
+                               if v[0] is not None), None)
+                if winner is None:
+                    cancelled.set()
+                    errs = "; ".join(
+                        f"{urlparse(b).hostname}: "
+                        f"{results.get(b, (None, None, 'timeout'))[2]}"
+                        for b in self.bases)
+                    AgnesProvider._endpoint_cache = {
+                        "ok": False, "route": route,
+                        "ts": time.monotonic(), "error": errs}
+                    self.last_diag = {
+                        "provider": "agnes", "endpoint": None,
+                        "connect_ms": None, "gen_ms": None,
+                        "proxy": route, "error": f"probe: {errs}"}
+                    print(f"[agnes] probe FAILED via {route}: {errs}",
+                          file=sys.stderr)
+                    raise ProviderError(
+                        f"Agnes endpoints unreachable (probe "
+                        f"{self.probe_timeout:.0f}s, via {route}): "
+                        f"{errs}", retryable=True, kind="connect")
+                sock, ms, _ = results[winner]
+                cancelled.set()
+                AgnesProvider._endpoint_cache = {
+                    "ok": True, "base": winner, "route": route,
+                    "ts": time.monotonic(), "connect_ms": ms}
+                print(f"[agnes] probe winner="
+                      f"{urlparse(winner).hostname} via {route} "
+                      f"connect_ms={ms}", file=sys.stderr)
+                return winner, sock, ms, proxy
 
 
 def get_provider(name=None):
