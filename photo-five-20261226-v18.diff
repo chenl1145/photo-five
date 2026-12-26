@@ -1,0 +1,306 @@
+--- app.py.bak-20261226-pre-csrf18	2026-12-26 05:18:12.749966727 +0000
++++ app.py	2026-12-26 05:18:30.353952540 +0000
+@@ -50,7 +50,7 @@
+ <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
+ <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
+ <p class=st id=proxyInfo></p>
+-<p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
++<p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；中转是主人自用 Cloudflare Worker（默认进竞速，胜出时 Agnes key 与底图经该 Worker 转发，含此默认值的 exe 不要外传；AGNES_RELAY_BASE=none 可关）。有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
+ <input id=proxyInput size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
+ <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
+ <script>
+@@ -1705,6 +1705,104 @@
+         msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
+             "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
+ 
++# --- local-service request guard (Pickle seq1774 #1, .18) ---
++# The service binds 127.0.0.1, but any web page the user opens
++# can still POST cross-site to it (text/plain = no preflight).
++# /api/proxy rewrites .env PHOTO_FIVE_PROXY, so a silent
++# cross-site POST could redirect AGNES_API_KEY + uploaded
++# images to an attacker proxy. Guard: Host must be loopback
++# (also kills DNS-rebinding reads), Origin absent or same
++# loopback origin, Sec-Fetch-Site absent/same-origin/none.
++_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
++
++
++def _host_port_ok(value, server_port):
++    """Host/Origin authority: loopback host, port absent or
++    equal to the listening port."""
++    if not value:
++        return False
++    try:
++        u = urlparse("//" + value.strip())
++        host, port = u.hostname, u.port
++    except ValueError:
++        return False
++    if (host or "").lower() not in _LOOPBACK_HOSTS:
++        return False
++    return port is None or port == server_port
++
++
++def _local_request_ok(headers, server_port):
++    if not _host_port_ok(headers.get("Host", ""), server_port):
++        return False
++    origin = headers.get("Origin")
++    if origin:
++        u = urlparse(origin)
++        if u.scheme != "http" or not _host_port_ok(u.netloc,
++                                                   server_port):
++            return False
++    sfs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
++    if sfs and sfs not in ("same-origin", "none"):
++        return False
++    return True
++
++
++def _valid_proxy(proxy):
++    """'' (system) / 'none' (direct) / scheme://[user:pass@]host:port
++    with port 1-65535, IPv6 literal allowed, no path/query/
++    fragment/whitespace (newline would inject extra .env lines).
++    Pickle seq1774 #5."""
++    if proxy == "" or proxy.lower() == "none":
++        return True
++    if any(c.isspace() or ord(c) < 0x20 for c in proxy):
++        return False
++    try:
++        u = urlparse(proxy)
++        port = u.port
++    except ValueError:
++        return False
++    if u.scheme.lower() not in ("http", "https", "socks5",
++                                "socks5h"):
++        return False
++    if not u.hostname or port is None or not 1 <= port <= 65535:
++        return False
++    if u.path not in ("", "/") or u.query or u.fragment:
++        return False
++    return True
++
++
++def _save_proxy_env(proxy, root=None):
++    """Atomically rewrite PHOTO_FIVE_PROXY in .env (Pickle
++    seq1774 #2): explicit UTF-8 (Windows GBK default would
++    crash on Chinese comments), last line newline-terminated
++    before appending (no glued lines), temp file in the same
++    directory + os.replace, permissions preserved (0600 new)."""
++    envp = os.path.join(root or ROOT, ".env")
++    lines = []
++    try:
++        with open(envp, encoding="utf-8") as fh:
++            lines = [ln for ln in fh
++                     if not ln.startswith("PHOTO_FIVE_PROXY=")]
++    except OSError:
++        pass
++    if lines and not lines[-1].endswith("\n"):
++        lines[-1] += "\n"
++    if proxy:
++        lines.append(f"PHOTO_FIVE_PROXY={proxy}\n")
++    tmp = envp + ".tmp"
++    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
++        fh.writelines(lines)
++        fh.flush()
++        os.fsync(fh.fileno())
++    try:
++        os.chmod(tmp, os.stat(envp).st_mode & 0o777)
++    except OSError:
++        try:
++            os.chmod(tmp, 0o600)
++        except OSError:
++            pass
++    os.replace(tmp, envp)
++
++
+ class Handler(BaseHTTPRequestHandler):
+     def log_message(self, *a):
+         pass
+@@ -1718,6 +1816,9 @@
+         self.wfile.write(body)
+ 
+     def do_GET(self):
++        if not _local_request_ok(self.headers,
++                                 self.server.server_address[1]):
++            return self._json({"error": "forbidden"}, 403)
+         path = urlparse(self.path).path
+         if path == "/":
+             try:
+@@ -1736,26 +1837,39 @@
+                                "proxy": _proxy_display(
+                                    _resolve_proxy())})
+         if path == "/api/connect-test":
+-            from providers import _tls_connect, resolve_proxy
+-            hosts = ["apihub.agnes-ai.com", "apihub.agnes-ai.cn",
+-                     "agnes-relay.1006116687.workers.dev"]
+-            results = []
+-            def _probe(h):
++            # Same endpoint config as the race itself (Pickle
++            # seq1774 #3): AGNES_RELAY_BASE=none/custom honoured,
++            # and a probe that outlives the join deadline is
++            # reported as timeout, never silently dropped.
++            from providers import (_tls_connect, agnes_bases,
++                                   resolve_proxy)
++            targets = []
++            for base in agnes_bases():
++                u = urlparse(base)
++                if u.hostname:
++                    targets.append((u.hostname, u.port or 443))
++            results = [None] * len(targets)
++            def _probe(i, h, p):
+                 t0 = time.monotonic()
+                 try:
+-                    sock = _tls_connect(h, 443, 5, resolve_proxy(h))
++                    sock = _tls_connect(h, p, 5, resolve_proxy(h))
+                     sock.close()
+-                    results.append({"host": h, "ok": True,
+-                                    "ms": int((time.monotonic()-t0)*1000)})
++                    results[i] = {"host": h, "ok": True,
++                                  "ms": int((time.monotonic()-t0)*1000)}
+                 except Exception as e:
+-                    results.append({"host": h, "ok": False,
+-                                    "error": str(e)[:120]})
+-            ths = [threading.Thread(target=_probe, args=(h,))
+-                   for h in hosts]
++                    results[i] = {"host": h, "ok": False,
++                                  "error": str(e)[:120]}
++            ths = [threading.Thread(target=_probe, args=(i, h, p),
++                                    daemon=True)
++                   for i, (h, p) in enumerate(targets)]
+             [th.start() for th in ths]
+-            [th.join(6) for th in ths]
+-            order = {h: i for i, h in enumerate(hosts)}
+-            results.sort(key=lambda x: order[x["host"]])
++            deadline = time.monotonic() + 6
++            for th in ths:
++                th.join(max(0.0, deadline - time.monotonic()))
++            for i, (h, p) in enumerate(targets):
++                if results[i] is None:
++                    results[i] = {"host": h, "ok": False,
++                                  "error": "timeout"}
+             return self._json({"results": results})
+         if path == "/api/quota":
+             import datetime
+@@ -1812,34 +1926,48 @@
+         self._json({"error": "not found"}, 404)
+ 
+     def do_POST(self):
++        # CSRF/DNS-rebinding guard for every POST (Pickle
++        # seq1774 #1): cross-site pages get 403 before any
++        # state change; the same-origin UI is unaffected.
++        if not _local_request_ok(self.headers,
++                                 self.server.server_address[1]):
++            return self._json({"error": "forbidden"}, 403)
+         path = urlparse(self.path).path
+         parts = path.strip("/").split("/")
+         if path == "/api/proxy":
++            # application/json only: a cross-site text/plain
++            # form post (no preflight) is rejected even before
++            # the Origin check above.
++            ctype = (self.headers.get("Content-Type") or "")
++            if ctype.split(";")[0].strip().lower() != \
++                    "application/json":
++                return self._json(
++                    {"error": "Content-Type must be "
++                              "application/json"}, 415)
+             try:
+                 length = int(self.headers.get("Content-Length", 0))
+-                payload = json.loads(self.rfile.read(length) or b"{}")
++            except ValueError:
++                return self._json({"error": "bad Content-Length"},
++                                  400)
++            if length <= 0 or length > 4096:
++                return self._json({"error": "bad length"}, 400)
++            try:
++                payload = json.loads(self.rfile.read(length))
+             except Exception:
+                 return self._json({"error": "bad json"}, 400)
+-            proxy = str(payload.get("proxy", "")).strip()
+-            if proxy and not re.match(
+-                    r"^(https?|socks5)://[\w.\-]+:\d+$", proxy) \
+-                    and proxy.lower() != "none":
++            if not isinstance(payload, dict) or not isinstance(
++                    payload.get("proxy", ""), str):
++                return self._json({"error": "bad payload"}, 400)
++            proxy = payload.get("proxy", "").strip()
++            if not _valid_proxy(proxy):
+                 return self._json(
+-                    {"error": "代理格式不对，例 http://127.0.0.1:7890"}, 400)
+-            envp = os.path.join(ROOT, ".env")
+-            lines = []
+-            try:
+-                lines = [ln for ln in open(envp)
+-                         if not ln.startswith("PHOTO_FIVE_PROXY=")]
+-            except OSError:
+-                pass
++                    {"error": "代理格式不对，例 http://127.0.0.1:7890"},
++                    400)
++            _save_proxy_env(proxy)
+             if proxy:
+-                lines.append(f"PHOTO_FIVE_PROXY={proxy}\n")
+                 os.environ["PHOTO_FIVE_PROXY"] = proxy
+             else:
+                 os.environ.pop("PHOTO_FIVE_PROXY", None)
+-            with open(envp, "w") as fh:
+-                fh.writelines(lines)
+             try:
+                 from providers import AgnesProvider
+                 AgnesProvider._endpoint_cache = None
+--- providers.py.bak-20261226-pre-csrf18	2026-12-26 05:18:12.751764434 +0000
++++ providers.py	2026-12-26 05:18:19.674952623 +0000
+@@ -64,6 +64,26 @@
+     return env
+ 
+ 
++def agnes_bases(env=None):
++    """Agnes endpoint bases in race order (single source for the
++    provider and the UI connect-test, Pickle seq1774 #3: the
++    connect-test hardcoded the relay host and ignored
++    AGNES_RELAY_BASE=none / custom relay). env defaults to
++    os.environ overlaid with .env (env wins), matching
++    AgnesProvider's own merge."""
++    if env is None:
++        env = dict(os.environ)
++        for k, v in _dot_env().items():
++            env.setdefault(k, v)
++    relay = env.get("AGNES_RELAY_BASE",
++                    "https://agnes-relay.1006116687.workers.dev/v1")
++    bases = ["https://apihub.agnes-ai.com/v1",
++             "https://apihub.agnes-ai.cn/v1"]
++    if relay and relay.strip().lower() != "none":
++        bases.append(relay.strip().rstrip("/"))
++    return bases
++
++
+ def resolve_proxy(host=None):
+     """Explicit proxy resolution (2026-12-26, user WinError 10060:
+     Agnes unreachable direct from the user's network).
+@@ -851,12 +871,7 @@
+         # workers.dev reachability from CN is NOT guaranteed --
+         # if all three fail the circuit breaker still falls to
+         # CF, and a local node via PHOTO_FIVE_PROXY remains.
+-        relay = env.get("AGNES_RELAY_BASE",
+-                        "https://agnes-relay.1006116687.workers.dev/v1")
+-        self.bases = ["https://apihub.agnes-ai.com/v1",
+-                      "https://apihub.agnes-ai.cn/v1"]
+-        if relay and relay.lower() != "none":
+-            self.bases.append(relay.rstrip("/"))
++        self.bases = agnes_bases(env)
+ 
+     def available(self):
+         return bool(self.key)
+--- README.md.bak-20261226-pre-csrf18	2026-12-26 05:18:12.753649191 +0000
++++ README.md	2026-12-26 05:18:32.706952522 +0000
+@@ -108,7 +108,8 @@
+ | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | Cloudflare Workers AI 免费档；令牌在 `.env`（0600），2026-12-25 已实测验通 |
+ | `PHOTO_FIVE_ALLOW_MOCK=1` | 允许 mock 合成引擎进兜底池（离线演示，非 AI） |
+ | `PHOTO_FIVE_PORT` | 端口，默认 8765 |
+-| `PHOTO_FIVE_PROXY` | 代理覆盖（环境变量或 `.env`）：如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`；`none`=强制直连。不设时读系统代理（环境变量/Windows 注册表）。页面顶部显示当前代理 host（无凭据） |
++| `PHOTO_FIVE_PROXY` | 代理覆盖（环境变量或 `.env`）：如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`（可带账号密码、IPv6，端口 1–65535）；`none`=强制直连。不设时读系统代理（环境变量/Windows 注册表）。页面顶部显示当前代理 host（无凭据）。保存接口只收同源 JSON（Host/Origin/Sec-Fetch-Site 校验，防恶意网页跨站改代理） |
++| `AGNES_RELAY_BASE` | Agnes 中转基址，默认主人自用 Cloudflare Worker `agnes-relay.1006116687.workers.dev`，与 `.com`/`.cn` 直连竞速、胜出时 Agnes key 与底图经该 Worker 转发；`none`=关中转只走直连。**含个人 Worker 默认值的 exe 不要外传** |
+ 
+ **连接诊断（2026-12-26）**：Agnes 首次调用并发探针竞速
+ `.com`/`.cn`（只连 TCP+TLS、不发请求不烧额度，5s 内胜者缓存）；
+--- VERSION.bak-20261226-pre-csrf18	2026-12-26 05:18:12.755564784 +0000
++++ VERSION	2026-12-26 05:19:28.925832009 +0000
+@@ -1 +1 @@
+-2026.12.26.17
++2026.12.26.18
