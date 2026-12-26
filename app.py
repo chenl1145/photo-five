@@ -630,6 +630,21 @@ def _glm_key():
         return ""
 
 
+def _plan_budget_s():
+    """Planner wait budget (.31, Pickle seq1824): GLM fires
+    staggered at GLM_STAGGER_S and measured 12.9s to plan, so
+    a flat 14s deadline left it ~10s -- the fallback could
+    never land. Budget = stagger + 14s when GLM can race.
+    The job's slot wait must use the same budget, else slots
+    give up at PLAN_WAIT_S+1 and discard the late GLM plan.
+    Agnes winning early still returns at once; the longer
+    wait is only spent when Agnes is slow/dead, which is
+    exactly when the GLM fallback matters."""
+    if _glm_key():
+        return max(PLAN_WAIT_S, GLM_STAGGER_S + 14.0)
+    return PLAN_WAIT_S
+
+
 def _glm_extra(model=None):
     m = model or GLM_MODEL
     if m.startswith("glm-5"):
@@ -1362,10 +1377,7 @@ def _plan_scene(img, timeout=None, cancel_event=None):
         return _validate_plan(PLAN_FN(img))
     glm_key = _glm_key()
     if timeout is None:
-        # GLM measured ~13s; widen the wait only when it can
-        # race -- Agnes winning early still returns at once.
-        timeout = max(PLAN_WAIT_S, 14.0) if glm_key \
-            else PLAN_WAIT_S
+        timeout = _plan_budget_s()
     prov = _AG(timeout=timeout)
     if not prov.available() and not glm_key:
         return None
@@ -1997,7 +2009,10 @@ class FusionJob:
                 return {"unverified": "mock offline",
                         "skipped_mock": True}
             glm_key = _glm_key()
-            review_wait = max(REVIEW_WAIT_S, 14.0) \
+            # GLM review measured 5.4s; stagger + 10s headroom
+            # (Pickle seq1824 formula, = 14s at defaults).
+            review_wait = max(REVIEW_WAIT_S,
+                              GLM_STAGGER_S + 10.0) \
                 if glm_key else REVIEW_WAIT_S
             prov = _AG(timeout=review_wait)
             if not prov.available() and not glm_key:
@@ -2857,7 +2872,10 @@ class FusionJob:
             # planner measured 2.5-3.5s; slots start with
             # bespoke shots when it lands, fixed variants when
             # it does not (never blocks generation).
-            _wait_end = time.monotonic() + PLAN_WAIT_S + 1
+            # Same budget as the planner itself (.31): with
+            # GLM racing, slots wait stagger+14+1 so the
+            # fallback plan can actually land (seq1824).
+            _wait_end = time.monotonic() + _plan_budget_s() + 1
             while not self._plan_done.wait(0.2):
                 if (self.cancel_event.is_set()
                         or time.monotonic() >= _wait_end):
@@ -3459,13 +3477,12 @@ def _save_env_var(name, value, root=None):
         fh.writelines(lines)
         fh.flush()
         os.fsync(fh.fileno())
+    # .env holds API keys: always 0600, never copy a wider
+    # pre-existing mode back (Pickle seq1824).
     try:
-        os.chmod(tmp, os.stat(envp).st_mode & 0o777)
+        os.chmod(tmp, 0o600)
     except OSError:
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        pass
     os.replace(tmp, envp)
 
 
@@ -3474,7 +3491,7 @@ def _save_proxy_env(proxy, root=None):
     seq1774 #2): explicit UTF-8 (Windows GBK default would
     crash on Chinese comments), last line newline-terminated
     before appending (no glued lines), temp file in the same
-    directory + os.replace, permissions preserved (0600 new)."""
+    directory + os.replace, always 0600 (.env holds keys)."""
     envp = os.path.join(root or ROOT, ".env")
     lines = []
     try:
@@ -3493,13 +3510,12 @@ def _save_proxy_env(proxy, root=None):
         fh.writelines(lines)
         fh.flush()
         os.fsync(fh.fileno())
+    # .env holds API keys: always 0600, never copy a wider
+    # pre-existing mode back (Pickle seq1824).
     try:
-        os.chmod(tmp, os.stat(envp).st_mode & 0o777)
+        os.chmod(tmp, 0o600)
     except OSError:
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        pass
     os.replace(tmp, envp)
 
 
