@@ -10,6 +10,7 @@ Env:    PHOTO_FIVE_PROVIDER=agnes|cloudflare|modelscope|mock (default Agnes; Mod
 """
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -682,6 +683,18 @@ _SLOT_REMOVE_PROTECTED_RE = re.compile(
     r"railing|steps?)\b[^,.;]*")
 
 _NEG_RE = re.compile(r"(?i)\b(no|not|never|without|avoid)\b")
+_DIST_RE = re.compile(r"(?i)\b(?:far|away)\s+from\b")
+
+
+def _negated_before(s, pos):
+    """Negation/distance in the same clause before pos
+    (Pickle seq1800): 'never standing on the water' and
+    'far from the railing' are prohibitions/distance, not
+    support use. Clause-scoped so an earlier clause's 'no'
+    does not exempt a later affirmative violation."""
+    start = max(s.rfind(c, 0, pos) for c in ",.;") + 1
+    seg = s[start:pos]
+    return bool(_NEG_RE.search(seg) or _DIST_RE.search(seg))
 _BAN_SEQ_RE = re.compile(
     r"(?i)\b(?:sky|sunset|sunrise|golden hour|blue hour|rain|"
     r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
@@ -928,21 +941,29 @@ def _validate_plan(raw):
         # unless negated ("no new bridge" is an instruction).
         invented = False
         m = _INVENT_STRUCT_RE.search(s)
-        if m and not _NEG_RE.search(s[:m.start()]):
+        if m and not _negated_before(s, m.start()):
             invented = True
         # Structure used as support but absent from zones
         # (e.g. "walking down the stairs", no stairs zone).
+        # Match positions, not str.index (Pickle seq1800:
+        # index('ramp') hits inside 'cramped'); negation and
+        # distance phrases exempt ('far from the railing').
         if not invented and person:
             for w in ("stairs", "staircase", "bridge", "platform",
                       "railing", "ramp", "balcony"):
-                if re.search(r"(?i)\b" + w + r"\b", s) and \
-                        w not in zone_surfaces and \
-                        not _NEG_RE.search(s[:s.lower().index(w)]):
+                if w in zone_surfaces:
+                    continue
+                if any(not _negated_before(s, mm.start())
+                       for mm in re.finditer(
+                           r"(?i)\b" + w + r"\b", s)):
                     invented = True
                     break
+        on_forbidden = any(
+            not _negated_before(s, mm.start())
+            for mm in _PERSON_ON_FORBIDDEN_RE.finditer(s))
         bad = (
             invented
-            or bool(_PERSON_ON_FORBIDDEN_RE.search(s))
+            or on_forbidden
             or (person and zone is None)
             or (person and action not in (zone or {}).get(
                 "actions", []))
@@ -1162,7 +1183,11 @@ def _validate_review(raw):
         if result not in ("pass", "fail", "na", "uncertain"):
             return None
         try:
-            conf = max(0.0, min(float(c.get("confidence", 0)), 1.0))
+            conf = float(c.get("confidence", 0))
+            if isinstance(c.get("confidence"), bool) or \
+                    not math.isfinite(conf):
+                conf = 0.0  # inf/nan never high-confidence
+            conf = max(0.0, min(conf, 1.0))
         except Exception:
             conf = 0.0
         evidence = str(c.get("evidence", ""))[:60]
@@ -1827,9 +1852,14 @@ class FusionJob:
                        else 1)
             if not bases:
                 return {"unverified": "no review endpoint"}
-            if not _REVIEW_SEM.acquire(
-                    timeout=REVIEW_WAIT_S):
-                return {"unverified": "review queue timeout"}
+            # Poll cancel while queued (Pickle seq1800): a
+            # cancelled job must not wait out the full 10s.
+            _sem_deadline = time.monotonic() + REVIEW_WAIT_S
+            while not _REVIEW_SEM.acquire(timeout=0.2):
+                if self.cancel_event.is_set():
+                    return {"unverified": "review cancelled"}
+                if time.monotonic() >= _sem_deadline:
+                    return {"unverified": "review queue timeout"}
             try:
                 left = REVIEW_WAIT_S - (time.monotonic() - t0)
                 if left <= 1:
@@ -2334,6 +2364,12 @@ class FusionJob:
                                 "skipped_mock") else "unverified")
                         slot["visual_gate_detail"] = {
                             "unverified": _verdict["unverified"]}
+                        # Pickle seq1800 must-fix: a prior hard
+                        # fail redrawn into an unverified review
+                        # must not wash out to silent done.
+                        if slot.get("visual_history"):
+                            slot["gate_fails"].append(
+                                "visual_retry_unverified")
                     else:
                         _visual_hard = _verdict["hard_fails"]
                         slot["visual_gate"] = (
