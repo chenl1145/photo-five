@@ -975,17 +975,20 @@ class FusionJob:
                     _spawn_counted(
                         _cf_call if _cf_first else _agnes_call,
                         "cloudflare" if _cf_first else "agnes")
-                    if not _wait_until(t0 + RACE_AGNES_AFTER_S):
+                    # Stage 2 at +6s, or immediately if stage 1
+                    # settled failed (Pickle seq1771: fast-fail
+                    # must not skip the +16s duplicate below).
+                    _wait_until(t0 + RACE_AGNES_AFTER_S)
+                    if not results:
                         _spawn_counted(
                             _agnes_call if _cf_first else _cf_call,
                             "agnes" if _cf_first else "cloudflare")
-                        if not _wait_until(
-                                t0 + RACE_AGNES_DUP_AFTER_S):
-                            _spawn_counted(_agnes_call, "agnes")
-                    elif not results and errors:
-                        _spawn_counted(
-                            _agnes_call if _cf_first else _cf_call,
-                            "agnes" if _cf_first else "cloudflare")
+                    # Stage 3 Agnes duplicate at +16s -- only if
+                    # no 429/5xx stopped hedging (Pickle seq1771:
+                    # race path never checked hedge_budget).
+                    _wait_until(t0 + RACE_AGNES_DUP_AFTER_S)
+                    if not results and not self.hedge_budget.stopped:
+                        _spawn_counted(_agnes_call, "agnes")
                 _wait_until(t0 + RACE_MAX_WAIT_S)
                 with cond:
                     if results:
@@ -1304,43 +1307,6 @@ class FusionJob:
             return
         def face_gate(img):
             return _face_gate(img)
-            # (legacy body below unreachable; module _face_gate
-            # is the single source since .15)
-            # Frontal only: side profile / back / bowed are allowed.
-            try:
-                import cv2
-                import numpy as _np
-            except Exception as e:  # noqa: BLE001
-                return "skipped", f"opencv unavailable: {e}"
-            try:
-                cascade = cv2.CascadeClassifier(
-                    cv2.data.haarcascades
-                    + "haarcascade_frontalface_default.xml")
-                if cascade.empty():
-                    return "skipped", "haar cascade failed to load"
-                grey = cv2.cvtColor(_np.asarray(img), cv2.COLOR_RGB2GRAY)
-                ms = max(36, int(img.size[1] * 0.04))
-                # minNeighbors=10 calibrated 2026-12-25: 6 false-fired
-                # on stone/sign texture in no-people shots (2 hits x2),
-                # 10 -> 0 false hits on that group.
-                faces = cascade.detectMultiScale(
-                    grey, 1.1, 10, minSize=(ms, ms))
-                if len(faces):
-                    # Strong positive (Cue seq1404): a hit that
-                    # survives minNeighbors=20. Calibrated
-                    # 2026-12-25: spring slot2 stone/sign false
-                    # boxes (2 at mn=10) die at mn=20; a real
-                    # frontal face survives mn=30. Item-only
-                    # slots exempt only the weak hits.
-                    strong = cascade.detectMultiScale(
-                        grey, 1.1, 20, minSize=(ms, ms))
-                    if len(strong):
-                        return "fail", ("STRONG frontal face(s): "
-                                        f"{strong.tolist()}")
-                    return "fail", f"frontal face(s): {faces.tolist()}"
-                return "pass", "no frontal face"
-            except Exception as e:  # noqa: BLE001
-                return "skipped", f"face detector error: {e}"
         # Stable five-image snapshot (Cue seq1370): load each valid
         # slot once into memory with its file identity. Face,
         # thumbnail and group gates all judge these in-memory
