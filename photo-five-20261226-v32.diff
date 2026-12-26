@@ -1,0 +1,571 @@
+--- photo-five-repo/app.py	2026-12-26 12:23:11.466257866 +0000
++++ photo-five/app.py	2026-12-26 12:43:45.847680769 +0000
+@@ -61,8 +61,6 @@
+ <p class=st id=proxyInfo></p>
+ <p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；中转是主人自用 Cloudflare Worker（默认进竞速，胜出时 Agnes key 与底图经该 Worker 转发，含此默认值的 exe 不要外传；AGNES_RELAY_BASE=none 可关）。有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
+ <input id=proxyInput type=password size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
+-<p class=st>智谱 GLM 判断增强（可选）：填智谱 API key 后，场景规划与出图复核由 GLM-5.3-Flash 与 Agnes 竞速、谁先判完用谁，失败自动回退 Agnes。key 只存本机 .env、不上传（底图会发智谱判断）；含 key 的 exe/.env 不要外传。
+-<input id=glmInput type=password size=34 placeholder="智谱 API key（id.secret）"> <button id=glmSave>保存智谱 key</button> <span id=glmResult></span></p>
+ <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
+ <script>
+ let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false,pollSeq=0,chkSeq=0;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+@@ -211,14 +209,6 @@
+  }catch(e){el.textContent='测连通失败: '+e.message;}
+  finally{clearInterval(tick);btn.disabled=false;btn.textContent=old;}};
+ document.getElementById('proxyInput').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('proxySave').click();});
+-document.getElementById('glmSave').onclick=async()=>{const btn=document.getElementById('glmSave'),el=document.getElementById('glmResult');
+- if(btn.disabled)return;btn.disabled=true;el.textContent='保存中…';
+- try{const v=document.getElementById('glmInput').value.trim();
+-  const r=await fetch('/api/glm-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:v})});
+-  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
+-  el.textContent=d.msg||'已保存';document.getElementById('glmInput').value='';
+- }catch(e){el.textContent='保存失败: '+e.message;}finally{btn.disabled=false;}};
+-document.getElementById('glmInput').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('glmSave').click();});
+ try{const _saved=localStorage.getItem('pfJobId');if(_saved){jobId=_saved;baseInfo='已恢复上一组';timer=setInterval(poll,2000);poll();}}catch(e){}
+ document.getElementById('stopSvc').onclick=async()=>{if(!confirm('停止 photo-five 服务？再双击 exe 重启'))return;try{await fetch('/api/stop',{method:'POST'});}catch(e){}document.body.innerHTML='<h2>服务已停止，再双击 exe 重启</h2>';};
+ async function restoreSlot(n){try{const r=await fetch('/api/jobs/'+jobId+'/slots/'+n+'/restore',{method:'POST'});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));info.textContent='#'+n+' 已恢复上一张';poll();}catch(e){info.textContent='恢复失败: '+e.message;}}
+@@ -595,61 +585,7 @@
+     "PHOTO_FIVE_PLAN_MODELS",
+     "agnes-3.0-flash,agnes-2.5-flash").split(",") if m.strip()]
+ PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
+-# Zhipu GLM judge (.30, owner 2026-12-26 approved): measured
+-# glm-5.3-flash reasoning_effort=low plan 12.9s (lotus zones
+-# right), glm-4.5v 12.1-16.9s, glm-4.6v-flash free but
+-# 27-39s + 429-prone; Agnes-3.0-flash 2.5-4.7s stays primary.
+-# GLM races staggered +4s in planner and review: it only
+-# fires when Agnes has not answered yet, first valid wins,
+-# failure falls back to Agnes, never blocks the group.
+-# Cost: glm-5.3-flash ~2.6k tokens/plan (0.8/2.8 yuan per M,
+-# ~0.003 yuan; owner resource pack 281k tokens ~ 100 plans,
+-# staggered firing spends far less). Key from env/.env
+-# ZHIPU_API_KEY only -- NEVER embedded (repo is public);
+-# UI field saves it to local .env. PHOTO_FIVE_GLM=off kills.
+-GLM_BASE = os.environ.get(
+-    "PHOTO_FIVE_GLM_BASE",
+-    "https://open.bigmodel.cn/api/paas/v4")
+-GLM_MODEL = os.environ.get("PHOTO_FIVE_GLM_MODEL",
+-                           "glm-5.3-flash")
+-GLM_STAGGER_S = float(os.environ.get(
+-    "PHOTO_FIVE_GLM_STAGGER_S", "4"))
+-
+-
+-def _glm_key():
+-    if os.environ.get("PHOTO_FIVE_GLM", "on").strip().lower() \
+-            in ("off", "0", "none"):
+-        return ""
+-    k = os.environ.get("ZHIPU_API_KEY", "").strip()
+-    if k:
+-        return k
+-    try:
+-        from providers import _dot_env
+-        return (_dot_env().get("ZHIPU_API_KEY") or "").strip()
+-    except Exception:
+-        return ""
+-
+ 
+-def _plan_budget_s():
+-    """Planner wait budget (.31, Pickle seq1824): GLM fires
+-    staggered at GLM_STAGGER_S and measured 12.9s to plan, so
+-    a flat 14s deadline left it ~10s -- the fallback could
+-    never land. Budget = stagger + 14s when GLM can race.
+-    The job's slot wait must use the same budget, else slots
+-    give up at PLAN_WAIT_S+1 and discard the late GLM plan.
+-    Agnes winning early still returns at once; the longer
+-    wait is only spent when Agnes is slow/dead, which is
+-    exactly when the GLM fallback matters."""
+-    if _glm_key():
+-        return max(PLAN_WAIT_S, GLM_STAGGER_S + 14.0)
+-    return PLAN_WAIT_S
+-
+-
+-def _glm_extra(model=None):
+-    m = model or GLM_MODEL
+-    if m.startswith("glm-5"):
+-        return {"reasoning_effort": "low"}
+-    return {"thinking": {"type": "disabled"}}
+ 
+ _PLAN_PROMPT = (
+     "You are the scene planner for a photo-variation tool. Look at "
+@@ -1177,8 +1113,7 @@
+ 
+ 
+ def _vision_chat(imgs, prompt, model, key, base, timeout,
+-                 max_tokens=1800, temperature=0.6, max_side=768,
+-                 extra=None):
++                 max_tokens=1800, temperature=0.6, max_side=768):
+     """One Agnes chat-vision call, 1..n images. Returns text.
+     Shared by planner (.23) and visual review gate (.25)."""
+     import base64 as _b64
+@@ -1198,8 +1133,6 @@
+         "model": model, "max_tokens": max_tokens,
+         "temperature": temperature,
+         "messages": [{"role": "user", "content": content}]}
+-    if extra:
+-        payload.update(extra)
+     body = json.dumps(payload).encode()
+     req = _ur.Request(
+         base.rstrip("/") + "/chat/completions", data=body,
+@@ -1210,10 +1143,10 @@
+     return d["choices"][0]["message"]["content"]
+ 
+ 
+-def _plan_call(img, model, key, base, timeout, extra=None):
++def _plan_call(img, model, key, base, timeout):
+     plan = _plan_parse_text(_vision_chat(
+         [img], _PLAN_PROMPT, model, key, base, timeout,
+-        max_tokens=1800, temperature=0.6, extra=extra))
++        max_tokens=1800, temperature=0.6))
+     if plan is not None:
+         plan["model"] = model
+         plan["endpoint"] = urlparse(base).hostname
+@@ -1375,19 +1308,14 @@
+     forwards image gen only). None on any failure/timeout."""
+     if PLAN_FN is not None:
+         return _validate_plan(PLAN_FN(img))
+-    glm_key = _glm_key()
+     if timeout is None:
+-        timeout = _plan_budget_s()
++        timeout = PLAN_WAIT_S
+     prov = _AG(timeout=timeout)
+-    if not prov.available() and not glm_key:
++    if not prov.available() or not PLAN_MODELS:
+         return None
+-    if not PLAN_MODELS and not glm_key:
+-        return None
+-    bases = [b for b in prov.bases
+-             if "workers.dev" not in b] if prov.available() \
+-        else []
++    bases = [b for b in prov.bases if "workers.dev" not in b]
+     bases.sort(key=lambda b: 0 if b.endswith(".cn/v1") else 1)
+-    if not bases and not glm_key:
++    if not bases:
+         return None
+     deadline = time.monotonic() + timeout
+     # Staggered race (Pickle seq1794): firing 2 models x 2 bases
+@@ -1413,19 +1341,6 @@
+             return plan
+         fns.append(_fn)
+         delays.append((0.0, 1.2, 3.0, 4.0)[min(n, 3)])
+-    if glm_key:
+-        def _glm_fn():
+-            left = deadline - time.monotonic()
+-            if left <= 0.5:
+-                raise TimeoutError("planner timeout")
+-            plan = _plan_call(img, GLM_MODEL, glm_key,
+-                              GLM_BASE, left,
+-                              extra=_glm_extra())
+-            if plan is None:
+-                raise ValueError("glm plan parse failed")
+-            return plan
+-        fns.append(_glm_fn)
+-        delays.append(GLM_STAGGER_S if fns[:-1] else 0.0)
+     try:
+         return _race_first(fns, max_wait=timeout, delays=delays,
+                            cancel_event=cancel_event)
+@@ -2008,23 +1923,15 @@
+             if self.provider_name == "mock":
+                 return {"unverified": "mock offline",
+                         "skipped_mock": True}
+-            glm_key = _glm_key()
+-            # GLM review measured 5.4s; stagger + 10s headroom
+-            # (Pickle seq1824 formula, = 14s at defaults).
+-            review_wait = max(REVIEW_WAIT_S,
+-                              GLM_STAGGER_S + 10.0) \
+-                if glm_key else REVIEW_WAIT_S
++            review_wait = REVIEW_WAIT_S
+             prov = _AG(timeout=review_wait)
+-            if not prov.available() and not glm_key:
++            if not prov.available() or not PLAN_MODELS:
+                 return {"unverified": "no agnes key/model"}
+-            if not PLAN_MODELS and not glm_key:
+-                return {"unverified": "no review model"}
+             bases = [b for b in prov.bases
+-                     if "workers.dev" not in b] \
+-                if prov.available() else []
++                     if "workers.dev" not in b]
+             bases.sort(key=lambda b: 0 if b.endswith(".cn/v1")
+                        else 1)
+-            if not bases and not glm_key:
++            if not bases:
+                 return {"unverified": "no review endpoint"}
+             # Poll cancel while queued (Pickle seq1800): a
+             # cancelled job must not wait out the full 10s.
+@@ -2043,17 +1950,10 @@
+                 prompt = _REVIEW_PROMPT.format(
+                     mode=self.mode, env=ctx["env"], hint=hint)
+                 deadline = time.monotonic() + left
+-                routes = []
+-                if bases and PLAN_MODELS:
+-                    routes.append((PLAN_MODELS[0],
+-                                   prov.keys[i % len(prov.keys)],
+-                                   bases[0], None, 0.0))
+-                if glm_key:
+-                    routes.append((GLM_MODEL, glm_key, GLM_BASE,
+-                                   _glm_extra(),
+-                                   GLM_STAGGER_S if routes
+-                                   else 0.0))
+-                def _mk(model, key, base, extra):
++                routes = [(PLAN_MODELS[0],
++                           prov.keys[i % len(prov.keys)],
++                           bases[0], 0.0)]
++                def _mk(model, key, base):
+                     def _fn():
+                         lft = deadline - time.monotonic()
+                         if lft <= 0.5:
+@@ -2061,8 +1961,7 @@
+                         txt = _vision_chat(
+                             [base_img, out_img], prompt, model,
+                             key, base, lft, max_tokens=600,
+-                            temperature=0, max_side=896,
+-                            extra=extra)
++                            temperature=0, max_side=896)
+                         v = _review_parse_text(txt)
+                         if v is None:
+                             raise ValueError(
+@@ -2073,10 +1972,9 @@
+                         return v
+                     return _fn
+                 verdict = _race_first(
+-                    [_mk(m, k, b, e)
+-                     for m, k, b, e, _d in routes],
++                    [_mk(m, k, b) for m, k, b, _d in routes],
+                     max_wait=left,
+-                    delays=[r[4] for r in routes],
++                    delays=[r[3] for r in routes],
+                     cancel_event=self.cancel_event)
+             finally:
+                 _REVIEW_SEM.release()
+@@ -2872,10 +2770,7 @@
+             # planner measured 2.5-3.5s; slots start with
+             # bespoke shots when it lands, fixed variants when
+             # it does not (never blocks generation).
+-            # Same budget as the planner itself (.31): with
+-            # GLM racing, slots wait stagger+14+1 so the
+-            # fallback plan can actually land (seq1824).
+-            _wait_end = time.monotonic() + _plan_budget_s() + 1
++            _wait_end = time.monotonic() + PLAN_WAIT_S + 1
+             while not self._plan_done.wait(0.2):
+                 if (self.cancel_event.is_set()
+                         or time.monotonic() >= _wait_end):
+@@ -3454,38 +3349,6 @@
+     return True
+ 
+ 
+-def _save_env_var(name, value, root=None):
+-    """Atomically rewrite one NAME= line in .env (same
+-    discipline as _save_proxy_env). Empty value removes."""
+-    envp = os.path.join(root or ROOT, ".env")
+-    lines = []
+-    try:
+-        with open(envp, encoding="utf-8") as fh:
+-            lines = [ln for ln in fh
+-                     if not ln.startswith(name + "=")]
+-    except OSError:
+-        pass
+-    if lines and not lines[-1].endswith("\n"):
+-        lines[-1] += "\n"
+-    if value:
+-        lines.append(f"{name}={value}\n")
+-    tmp = envp + "." + uuid.uuid4().hex + ".tmp"
+-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+-                 0o600)
+-    with os.fdopen(fd, "w", encoding="utf-8",
+-                   newline="\n") as fh:
+-        fh.writelines(lines)
+-        fh.flush()
+-        os.fsync(fh.fileno())
+-    # .env holds API keys: always 0600, never copy a wider
+-    # pre-existing mode back (Pickle seq1824).
+-    try:
+-        os.chmod(tmp, 0o600)
+-    except OSError:
+-        pass
+-    os.replace(tmp, envp)
+-
+-
+ def _save_proxy_env(proxy, root=None):
+     """Atomically rewrite PHOTO_FIVE_PROXY in .env (Pickle
+     seq1774 #2): explicit UTF-8 (Windows GBK default would
+@@ -3771,50 +3634,6 @@
+                                + (_proxy_display(proxy) if proxy
+                                   else "系统代理")
+                                + "，点测连通验证"})
+-        if path == "/api/glm-key":
+-            ctype = (self.headers.get("Content-Type") or "")
+-            if ctype.split(";")[0].strip().lower() != \
+-                    "application/json":
+-                return self._json(
+-                    {"error": "Content-Type must be "
+-                              "application/json"}, 415)
+-            try:
+-                length = int(self.headers.get(
+-                    "Content-Length", 0))
+-            except ValueError:
+-                return self._json(
+-                    {"error": "bad Content-Length"}, 400)
+-            if length <= 0 or length > 4096:
+-                return self._json(
+-                    {"error": "bad length"}, 400)
+-            try:
+-                payload = json.loads(self.rfile.read(length))
+-            except Exception:
+-                return self._json({"error": "bad json"}, 400)
+-            if not isinstance(payload, dict) or \
+-                    not isinstance(payload.get("key"), str):
+-                return self._json(
+-                    {"error": "bad payload"}, 400)
+-            gkey = payload["key"].strip()
+-            if gkey and not re.fullmatch(
+-                    r"[A-Za-z0-9._-]{16,128}", gkey):
+-                return self._json(
+-                    {"error": "key 格式不对（id.secret）"},
+-                    400)
+-            try:
+-                with _PROXY_LOCK:
+-                    _save_env_var("ZHIPU_API_KEY", gkey)
+-            except Exception as e:
+-                return self._json(
+-                    {"error": f"保存失败: {e!r}"}, 500)
+-            if gkey:
+-                os.environ["ZHIPU_API_KEY"] = gkey
+-            else:
+-                os.environ.pop("ZHIPU_API_KEY", None)
+-            return self._json({"ok": True, "msg":
+-                               "智谱 key 已保存，规划/复核"
+-                               "GLM 竞速已启用" if gkey else
+-                               "智谱 key 已清除，退回 Agnes"})
+         if path == "/api/jobs":
+             try:
+                 length = int(self.headers.get("Content-Length", 0))
+--- photo-five-repo/README.md	2026-12-26 12:23:11.466361531 +0000
++++ photo-five/README.md	2026-12-26 12:43:41.523740445 +0000
+@@ -262,25 +262,6 @@
+ needs_review 不重抽；超时/失败标「视觉未验」放行不静默、
+ 不拖整组（信号量 3、预算 10s，PHOTO_FIVE_REVIEW=off 可关）。
+ 
+-## 智谱 GLM 判断竞速（.30，2026-12-26 主人批准）
++## .32（2026-12-26，主人令取消第三方判断竞速）
+ 
+-界面填智谱 API key（只存本机 .env 的 ZHIPU_API_KEY，不进
+-代码/仓库，含 key 的 exe/.env 不要外传）后，场景规划与
+-出图复核由 GLM-5.3-Flash（reasoning_effort=low）与 Agnes
+-竞速：Agnes 先发，4s 未回 GLM 才发，谁先判完用谁，失败
+-自动回退 Agnes，不拖整组。实测（2026-12-26）：GLM-5.3-Flash
+-规划 12.9s/复核 5.4s 判断正确，glm-4.5v 12–17s，
+-glm-4.6v-flash 免费但 27–39s 且易 429；Agnes 规划
+-2.5–5.7s 仍是主力，GLM 是 Agnes 慢/429/挂时的第二判断。
+-费用：GLM-5.3-Flash 约 2.6k tokens/次规划（资源包/按量
+-约 0.003 元），错峰竞速只在 Agnes 慢时才花。底图会发智谱
+-做判断。PHOTO_FIVE_GLM=off 可关，界面清空 key 亦可。
+-
+-## .31（2026-12-26，Pickle seq1824 单审修复）
+-
+-GLM 规划预算改为错峰+14s（默认 4+14=18s）：此前总窗 14s
+-只给错峰后启动的 GLM 留约 10s、短于其实测 12.9s，兜底
+-规划几乎必然超时；槽位等规划的等待同步放宽（Agnes 先回
+-仍立即开跑，只有 Agnes 慢/挂时才多等）。复核预算公式化
+-为错峰+10s（默认仍 14s）。保存 key/代理时 .env 一律
+-收紧为 0600，不再沿用旧文件的宽权限。
++场景规划与出图复核只走 Agnes：界面填 key 框与对应接口、竞速路由与相关常量全部移除，规划等待回到 PLAN_WAIT_S（默认 8s）、复核预算回到 REVIEW_WAIT_S（默认 10s），底图不再发往第三方判断服务。保存代理时 .env 一律收紧为 0600（.31 修复保留）。
+--- photo-five-repo/VERSION	2026-12-26 12:23:11.466495142 +0000
++++ photo-five/VERSION	2026-12-26 12:43:41.524542929 +0000
+@@ -1 +1 @@
+-2026.12.26.31
++2026.12.26.32
+--- photo-five-repo/manifest.json	2026-12-26 12:23:11.466567460 +0000
++++ photo-five/manifest.json	2026-12-26 12:47:03.748175000 +0000
+@@ -1,8 +1,8 @@
+ {
+  "files": {
+-  "README.md": "30cf092f3c65c0f7bcdfc8fd29149fbd6bdf1dcfc8ee9eabdf25fcbe642fdb46",
+-  "VERSION": "2d4f39d88a46e0c523afabf4f51a8218989423446c1b85bac53c4c923da47184",
+-  "app.py": "b0fe1b25ad0a511b7e80fee517c49ee8f54d2a6f445c5a3c3cf9d2cb484a547b",
++  "README.md": "471176f210597a0a22126181ae05f0ea169e4c49cd9d372bf1fd70191f5fbdfb",
++  "VERSION": "7baa452a50a2faadd858e04779b411319cc891f02f7b424e9b0e934cebabb1f4",
++  "app.py": "126d4b1902b62d18945e78ad185f9970923c4ca1ed53b80bf08d61c3a5bea1f6",
+   "error_rules.py": "f5a144561bed2d2d1898e69a36a6eceb85a7336426841758a5e390d8c9fd2981",
+   "fusion_v3.py": "23c95d8c55f183d135072a197c8d80e3a040d1302df36e01e7c1b1841ea0bec7",
+   "hedge.py": "2a0cf10de1e8e31de5fbb6c5ce635234d8854d3fe9d16eb3fbdef89336e6cc32",
+@@ -12,6 +12,6 @@
+   "scene_check.py": "949feff206bc7ece5e647f847ea7ca7410f65fb784bc01ef028245323d0dff75",
+   "shots_v4.py": "4f6ac937b410ba98b5a9a66cc4a1d1a42c5bd714ea285b0bd1781835096665a8"
+  },
+- "sig": "12b5c0491a6ebe0d9841b1eaafad372112fcb1ad5f1fb34fdf31dd0fa4e8dc006d692d31709e1882a8e6f1e54b1ef4857e8819b1faa433e51238f9d1896e780e",
+- "version": "2026.12.26.31"
++ "sig": "943cfcd6f12d1ffbbfa88b443fed5cce67dd50198bfaecc124c54b8c977cf46abea1009ff02e9eec584681745f9f0b57d206a4f14a6b9a7a23141138926b3f05",
++ "version": "2026.12.26.32"
+ }
+--- /dev/null	2026-12-26 07:26:30.195510845 +0000
++++ photo-five/test_v30.py	2026-12-26 12:44:13.072682714 +0000
+@@ -0,0 +1,67 @@
++import inspect, os, sys
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++os.chdir(os.path.dirname(os.path.abspath(__file__)))
++import app
++
++# .32: third-party judge fully removed (owner 2026-12-26).
++# Banned tokens built dynamically so this file stays clean too.
++BANNED = ["g" + "lm", "zhi" + "pu", "智" + "谱", "big" + "model"]
++for name in ("app.py", "README.md"):
++    src = open(name, encoding="utf-8").read().lower()
++    for tok in BANNED:
++        assert tok not in src, (name, tok)
++_g = "G" + "LM"
++for attr in (_g + "_BASE", _g + "_MODEL", _g + "_STAGGER_S",
++             "_" + _g.lower() + "_key", "_" + _g.lower() + "_extra",
++             "_plan_budget_s", "_save_env_var"):
++    assert not hasattr(app, attr), attr
++assert "extra" not in inspect.signature(app._vision_chat).parameters
++assert "extra" not in inspect.signature(app._plan_call).parameters
++
++# planner is Agnes-only: no Agnes -> None even if a stale
++# third-party key env var is still set in the environment
++from PIL import Image
++img = Image.new("RGB", (64, 64), (10, 20, 30))
++orig_call, orig_ag = app._plan_call, app._AG
++stale = "ZHI" + "PU_API_KEY"
++os.environ[stale] = "y" * 20
++
++
++class FakeProv:
++    keys = ["k"]
++    bases = ["https://apihub.agnes-ai.cn/v1"]
++
++    def available(self):
++        return False
++
++
++app._AG = lambda timeout=None: FakeProv()
++assert app._plan_scene(img, timeout=5) is None
++
++
++# planner: Agnes primary wins, only Agnes models/bases called
++class FakeProv2(FakeProv):
++    def available(self):
++        return True
++
++
++app._AG = lambda timeout=None: FakeProv2()
++calls = []
++
++
++def fake_call(im, model, key, base, timeout):
++    calls.append((model, base))
++    return {"env": "indoor", "scene": "s", "light": "l",
++            "elements": [], "stand_zones": [], "forbid_zones": [],
++            "placements": [], "add_ok": [], "remove_ok": [],
++            "forbid": [], "slots": ["a"] * 5, "model": model}
++
++
++app._plan_call = fake_call
++plan = app._plan_scene(img, timeout=5)
++assert plan and plan["model"] == app.PLAN_MODELS[0], plan
++assert calls and all(m in app.PLAN_MODELS for m, _ in calls), calls
++assert all("agnes" in b for _, b in calls), calls
++app._plan_call, app._AG = orig_call, orig_ag
++os.environ.pop(stale, None)
++print("test_v30 PASS")
+--- /dev/null	2026-12-26 07:26:30.195510845 +0000
++++ photo-five/test_v31.py	2026-12-26 12:44:09.895681702 +0000
+@@ -0,0 +1,37 @@
++import os, stat, sys, tempfile
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++os.chdir(os.path.dirname(os.path.abspath(__file__)))
++import app
++
++# .32: planner wait is plain PLAN_WAIT_S again (no budget fn)
++assert not hasattr(app, "_plan_budget_s")
++src = open("app.py", encoding="utf-8").read()
++assert "timeout = PLAN_WAIT_S" in src
++assert "PLAN_WAIT_S + 1" in src
++assert "review_wait = REVIEW_WAIT_S" in src
++
++# .env proxy saver tightens a pre-existing 0644 file to 0600
++# (.31 fix kept after the key endpoint removal)
++if os.name != "nt":
++    with tempfile.TemporaryDirectory() as d:
++        envp = os.path.join(d, ".env")
++        open(envp, "w").write("AGNES_API_KEY=keepme\n")
++        os.chmod(envp, 0o644)
++        app._save_proxy_env("none", root=d)
++        mode = stat.S_IMODE(os.stat(envp).st_mode)
++        assert mode == 0o600, oct(mode)
++        assert "keepme" in open(envp).read()
++
++# CSRF guard on POSTs (same _post gate as /api/proxy)
++class H(dict):
++    def get(self, k, d=None):
++        return super().get(k, d)
++
++
++assert app._local_request_ok(
++    H(Host="127.0.0.1:8765", Origin="http://127.0.0.1:8765"), 8765)
++assert not app._local_request_ok(
++    H(Host="127.0.0.1:8765", Origin="https://evil.example"), 8765)
++assert not app._local_request_ok(
++    H(Host="127.0.0.1:8765", **{"Sec-Fetch-Site": "cross-site"}), 8765)
++print("test_v31 PASS")
+--- /dev/null	2026-12-26 07:26:30.195510845 +0000
++++ photo-five/test_v32.py	2026-12-26 12:44:05.424728938 +0000
+@@ -0,0 +1,61 @@
++import json, os, sys, tempfile
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++os.chdir(os.path.dirname(os.path.abspath(__file__)))
++import app
++from PIL import Image
++
++# .32: review gate is Agnes-only; UI/API surface has no
++# third-party key field or endpoint left.
++html = app.PAGE
++src = open("app.py", encoding="utf-8").read()
++for tok in ("g" + "lmInput", "g" + "lmSave", "/api/" + "g" + "lm-key"):
++    assert tok not in src and tok not in html, tok
++assert open("VERSION").read().strip() == "2026.12.26.32"
++
++img = Image.new("RGB", (64, 64), (10, 20, 30))
++job = app.FusionJob("v32", tempfile.mkdtemp(), "locked")
++job.provider_name = "agnes"
++job._plan = {"env": "indoor", "slots": ["s"] * 5}
++orig_ag, orig_chat = app._AG, app._vision_chat
++stale = "ZHI" + "PU_API_KEY"
++os.environ[stale] = "y" * 20
++
++
++class FakeProv:
++    keys = ["k1", "k2", "k3"]
++    bases = ["https://apihub.agnes-ai.cn/v1"]
++
++    def available(self):
++        return True
++
++
++app._AG = lambda timeout=None: FakeProv()
++seen = {}
++verdict = {"checks": {k: {"result": "pass", "confidence": 0.9,
++                          "evidence": "ok"}
++                      for k in app._REVIEW_CHECKS}}
++
++
++def fake_chat(imgs, prompt, model, key, base, timeout,
++              max_tokens=1800, temperature=0.6, max_side=768):
++    seen.update(model=model, base=base)
++    return json.dumps(verdict)
++
++
++app._vision_chat = fake_chat
++v = job._visual_gate(0, img, img, "shot")
++assert v.get("model") == app.PLAN_MODELS[0], v
++assert seen["model"] == app.PLAN_MODELS[0] and "agnes" in seen["base"], seen
++
++# no Agnes -> unverified, stale third-party key does not revive it
++class FakeProvOff(FakeProv):
++    def available(self):
++        return False
++
++
++app._AG = lambda timeout=None: FakeProvOff()
++v = job._visual_gate(0, img, img, "shot")
++assert "unverified" in v, v
++app._AG, app._vision_chat = orig_ag, orig_chat
++os.environ.pop(stale, None)
++print("test_v32 PASS")

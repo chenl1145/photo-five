@@ -61,8 +61,6 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 <p class=st id=proxyInfo></p>
 <p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；中转是主人自用 Cloudflare Worker（默认进竞速，胜出时 Agnes key 与底图经该 Worker 转发，含此默认值的 exe 不要外传；AGNES_RELAY_BASE=none 可关）。有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
 <input id=proxyInput type=password size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
-<p class=st>智谱 GLM 判断增强（可选）：填智谱 API key 后，场景规划与出图复核由 GLM-5.3-Flash 与 Agnes 竞速、谁先判完用谁，失败自动回退 Agnes。key 只存本机 .env、不上传（底图会发智谱判断）；含 key 的 exe/.env 不要外传。
-<input id=glmInput type=password size=34 placeholder="智谱 API key（id.secret）"> <button id=glmSave>保存智谱 key</button> <span id=glmResult></span></p>
 <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
 <script>
 let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false,pollSeq=0,chkSeq=0;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -211,14 +209,6 @@ document.getElementById('connTest').onclick=async()=>{const btn=document.getElem
  }catch(e){el.textContent='测连通失败: '+e.message;}
  finally{clearInterval(tick);btn.disabled=false;btn.textContent=old;}};
 document.getElementById('proxyInput').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('proxySave').click();});
-document.getElementById('glmSave').onclick=async()=>{const btn=document.getElementById('glmSave'),el=document.getElementById('glmResult');
- if(btn.disabled)return;btn.disabled=true;el.textContent='保存中…';
- try{const v=document.getElementById('glmInput').value.trim();
-  const r=await fetch('/api/glm-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:v})});
-  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error('HTTP '+r.status+' '+(d.error||''));
-  el.textContent=d.msg||'已保存';document.getElementById('glmInput').value='';
- }catch(e){el.textContent='保存失败: '+e.message;}finally{btn.disabled=false;}};
-document.getElementById('glmInput').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('glmSave').click();});
 try{const _saved=localStorage.getItem('pfJobId');if(_saved){jobId=_saved;baseInfo='已恢复上一组';timer=setInterval(poll,2000);poll();}}catch(e){}
 document.getElementById('stopSvc').onclick=async()=>{if(!confirm('停止 photo-five 服务？再双击 exe 重启'))return;try{await fetch('/api/stop',{method:'POST'});}catch(e){}document.body.innerHTML='<h2>服务已停止，再双击 exe 重启</h2>';};
 async function restoreSlot(n){try{const r=await fetch('/api/jobs/'+jobId+'/slots/'+n+'/restore',{method:'POST'});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));info.textContent='#'+n+' 已恢复上一张';poll();}catch(e){info.textContent='恢复失败: '+e.message;}}
@@ -595,61 +585,7 @@ PLAN_MODELS = [m.strip() for m in os.environ.get(
     "PHOTO_FIVE_PLAN_MODELS",
     "agnes-3.0-flash,agnes-2.5-flash").split(",") if m.strip()]
 PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
-# Zhipu GLM judge (.30, owner 2026-12-26 approved): measured
-# glm-5.3-flash reasoning_effort=low plan 12.9s (lotus zones
-# right), glm-4.5v 12.1-16.9s, glm-4.6v-flash free but
-# 27-39s + 429-prone; Agnes-3.0-flash 2.5-4.7s stays primary.
-# GLM races staggered +4s in planner and review: it only
-# fires when Agnes has not answered yet, first valid wins,
-# failure falls back to Agnes, never blocks the group.
-# Cost: glm-5.3-flash ~2.6k tokens/plan (0.8/2.8 yuan per M,
-# ~0.003 yuan; owner resource pack 281k tokens ~ 100 plans,
-# staggered firing spends far less). Key from env/.env
-# ZHIPU_API_KEY only -- NEVER embedded (repo is public);
-# UI field saves it to local .env. PHOTO_FIVE_GLM=off kills.
-GLM_BASE = os.environ.get(
-    "PHOTO_FIVE_GLM_BASE",
-    "https://open.bigmodel.cn/api/paas/v4")
-GLM_MODEL = os.environ.get("PHOTO_FIVE_GLM_MODEL",
-                           "glm-5.3-flash")
-GLM_STAGGER_S = float(os.environ.get(
-    "PHOTO_FIVE_GLM_STAGGER_S", "4"))
 
-
-def _glm_key():
-    if os.environ.get("PHOTO_FIVE_GLM", "on").strip().lower() \
-            in ("off", "0", "none"):
-        return ""
-    k = os.environ.get("ZHIPU_API_KEY", "").strip()
-    if k:
-        return k
-    try:
-        from providers import _dot_env
-        return (_dot_env().get("ZHIPU_API_KEY") or "").strip()
-    except Exception:
-        return ""
-
-
-def _plan_budget_s():
-    """Planner wait budget (.31, Pickle seq1824): GLM fires
-    staggered at GLM_STAGGER_S and measured 12.9s to plan, so
-    a flat 14s deadline left it ~10s -- the fallback could
-    never land. Budget = stagger + 14s when GLM can race.
-    The job's slot wait must use the same budget, else slots
-    give up at PLAN_WAIT_S+1 and discard the late GLM plan.
-    Agnes winning early still returns at once; the longer
-    wait is only spent when Agnes is slow/dead, which is
-    exactly when the GLM fallback matters."""
-    if _glm_key():
-        return max(PLAN_WAIT_S, GLM_STAGGER_S + 14.0)
-    return PLAN_WAIT_S
-
-
-def _glm_extra(model=None):
-    m = model or GLM_MODEL
-    if m.startswith("glm-5"):
-        return {"reasoning_effort": "low"}
-    return {"thinking": {"type": "disabled"}}
 
 _PLAN_PROMPT = (
     "You are the scene planner for a photo-variation tool. Look at "
@@ -1177,8 +1113,7 @@ def _plan_parse_text(txt):
 
 
 def _vision_chat(imgs, prompt, model, key, base, timeout,
-                 max_tokens=1800, temperature=0.6, max_side=768,
-                 extra=None):
+                 max_tokens=1800, temperature=0.6, max_side=768):
     """One Agnes chat-vision call, 1..n images. Returns text.
     Shared by planner (.23) and visual review gate (.25)."""
     import base64 as _b64
@@ -1198,8 +1133,6 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
         "model": model, "max_tokens": max_tokens,
         "temperature": temperature,
         "messages": [{"role": "user", "content": content}]}
-    if extra:
-        payload.update(extra)
     body = json.dumps(payload).encode()
     req = _ur.Request(
         base.rstrip("/") + "/chat/completions", data=body,
@@ -1210,10 +1143,10 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
     return d["choices"][0]["message"]["content"]
 
 
-def _plan_call(img, model, key, base, timeout, extra=None):
+def _plan_call(img, model, key, base, timeout):
     plan = _plan_parse_text(_vision_chat(
         [img], _PLAN_PROMPT, model, key, base, timeout,
-        max_tokens=1800, temperature=0.6, extra=extra))
+        max_tokens=1800, temperature=0.6))
     if plan is not None:
         plan["model"] = model
         plan["endpoint"] = urlparse(base).hostname
@@ -1375,19 +1308,14 @@ def _plan_scene(img, timeout=None, cancel_event=None):
     forwards image gen only). None on any failure/timeout."""
     if PLAN_FN is not None:
         return _validate_plan(PLAN_FN(img))
-    glm_key = _glm_key()
     if timeout is None:
-        timeout = _plan_budget_s()
+        timeout = PLAN_WAIT_S
     prov = _AG(timeout=timeout)
-    if not prov.available() and not glm_key:
+    if not prov.available() or not PLAN_MODELS:
         return None
-    if not PLAN_MODELS and not glm_key:
-        return None
-    bases = [b for b in prov.bases
-             if "workers.dev" not in b] if prov.available() \
-        else []
+    bases = [b for b in prov.bases if "workers.dev" not in b]
     bases.sort(key=lambda b: 0 if b.endswith(".cn/v1") else 1)
-    if not bases and not glm_key:
+    if not bases:
         return None
     deadline = time.monotonic() + timeout
     # Staggered race (Pickle seq1794): firing 2 models x 2 bases
@@ -1413,19 +1341,6 @@ def _plan_scene(img, timeout=None, cancel_event=None):
             return plan
         fns.append(_fn)
         delays.append((0.0, 1.2, 3.0, 4.0)[min(n, 3)])
-    if glm_key:
-        def _glm_fn():
-            left = deadline - time.monotonic()
-            if left <= 0.5:
-                raise TimeoutError("planner timeout")
-            plan = _plan_call(img, GLM_MODEL, glm_key,
-                              GLM_BASE, left,
-                              extra=_glm_extra())
-            if plan is None:
-                raise ValueError("glm plan parse failed")
-            return plan
-        fns.append(_glm_fn)
-        delays.append(GLM_STAGGER_S if fns[:-1] else 0.0)
     try:
         return _race_first(fns, max_wait=timeout, delays=delays,
                            cancel_event=cancel_event)
@@ -2008,23 +1923,15 @@ class FusionJob:
             if self.provider_name == "mock":
                 return {"unverified": "mock offline",
                         "skipped_mock": True}
-            glm_key = _glm_key()
-            # GLM review measured 5.4s; stagger + 10s headroom
-            # (Pickle seq1824 formula, = 14s at defaults).
-            review_wait = max(REVIEW_WAIT_S,
-                              GLM_STAGGER_S + 10.0) \
-                if glm_key else REVIEW_WAIT_S
+            review_wait = REVIEW_WAIT_S
             prov = _AG(timeout=review_wait)
-            if not prov.available() and not glm_key:
+            if not prov.available() or not PLAN_MODELS:
                 return {"unverified": "no agnes key/model"}
-            if not PLAN_MODELS and not glm_key:
-                return {"unverified": "no review model"}
             bases = [b for b in prov.bases
-                     if "workers.dev" not in b] \
-                if prov.available() else []
+                     if "workers.dev" not in b]
             bases.sort(key=lambda b: 0 if b.endswith(".cn/v1")
                        else 1)
-            if not bases and not glm_key:
+            if not bases:
                 return {"unverified": "no review endpoint"}
             # Poll cancel while queued (Pickle seq1800): a
             # cancelled job must not wait out the full 10s.
@@ -2043,17 +1950,10 @@ class FusionJob:
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
-                routes = []
-                if bases and PLAN_MODELS:
-                    routes.append((PLAN_MODELS[0],
-                                   prov.keys[i % len(prov.keys)],
-                                   bases[0], None, 0.0))
-                if glm_key:
-                    routes.append((GLM_MODEL, glm_key, GLM_BASE,
-                                   _glm_extra(),
-                                   GLM_STAGGER_S if routes
-                                   else 0.0))
-                def _mk(model, key, base, extra):
+                routes = [(PLAN_MODELS[0],
+                           prov.keys[i % len(prov.keys)],
+                           bases[0], 0.0)]
+                def _mk(model, key, base):
                     def _fn():
                         lft = deadline - time.monotonic()
                         if lft <= 0.5:
@@ -2061,8 +1961,7 @@ class FusionJob:
                         txt = _vision_chat(
                             [base_img, out_img], prompt, model,
                             key, base, lft, max_tokens=600,
-                            temperature=0, max_side=896,
-                            extra=extra)
+                            temperature=0, max_side=896)
                         v = _review_parse_text(txt)
                         if v is None:
                             raise ValueError(
@@ -2073,10 +1972,9 @@ class FusionJob:
                         return v
                     return _fn
                 verdict = _race_first(
-                    [_mk(m, k, b, e)
-                     for m, k, b, e, _d in routes],
+                    [_mk(m, k, b) for m, k, b, _d in routes],
                     max_wait=left,
-                    delays=[r[4] for r in routes],
+                    delays=[r[3] for r in routes],
                     cancel_event=self.cancel_event)
             finally:
                 _REVIEW_SEM.release()
@@ -2872,10 +2770,7 @@ class FusionJob:
             # planner measured 2.5-3.5s; slots start with
             # bespoke shots when it lands, fixed variants when
             # it does not (never blocks generation).
-            # Same budget as the planner itself (.31): with
-            # GLM racing, slots wait stagger+14+1 so the
-            # fallback plan can actually land (seq1824).
-            _wait_end = time.monotonic() + _plan_budget_s() + 1
+            _wait_end = time.monotonic() + PLAN_WAIT_S + 1
             while not self._plan_done.wait(0.2):
                 if (self.cancel_event.is_set()
                         or time.monotonic() >= _wait_end):
@@ -3454,38 +3349,6 @@ def _valid_proxy(proxy):
     return True
 
 
-def _save_env_var(name, value, root=None):
-    """Atomically rewrite one NAME= line in .env (same
-    discipline as _save_proxy_env). Empty value removes."""
-    envp = os.path.join(root or ROOT, ".env")
-    lines = []
-    try:
-        with open(envp, encoding="utf-8") as fh:
-            lines = [ln for ln in fh
-                     if not ln.startswith(name + "=")]
-    except OSError:
-        pass
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    if value:
-        lines.append(f"{name}={value}\n")
-    tmp = envp + "." + uuid.uuid4().hex + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8",
-                   newline="\n") as fh:
-        fh.writelines(lines)
-        fh.flush()
-        os.fsync(fh.fileno())
-    # .env holds API keys: always 0600, never copy a wider
-    # pre-existing mode back (Pickle seq1824).
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, envp)
-
-
 def _save_proxy_env(proxy, root=None):
     """Atomically rewrite PHOTO_FIVE_PROXY in .env (Pickle
     seq1774 #2): explicit UTF-8 (Windows GBK default would
@@ -3771,50 +3634,6 @@ class Handler(BaseHTTPRequestHandler):
                                + (_proxy_display(proxy) if proxy
                                   else "系统代理")
                                + "，点测连通验证"})
-        if path == "/api/glm-key":
-            ctype = (self.headers.get("Content-Type") or "")
-            if ctype.split(";")[0].strip().lower() != \
-                    "application/json":
-                return self._json(
-                    {"error": "Content-Type must be "
-                              "application/json"}, 415)
-            try:
-                length = int(self.headers.get(
-                    "Content-Length", 0))
-            except ValueError:
-                return self._json(
-                    {"error": "bad Content-Length"}, 400)
-            if length <= 0 or length > 4096:
-                return self._json(
-                    {"error": "bad length"}, 400)
-            try:
-                payload = json.loads(self.rfile.read(length))
-            except Exception:
-                return self._json({"error": "bad json"}, 400)
-            if not isinstance(payload, dict) or \
-                    not isinstance(payload.get("key"), str):
-                return self._json(
-                    {"error": "bad payload"}, 400)
-            gkey = payload["key"].strip()
-            if gkey and not re.fullmatch(
-                    r"[A-Za-z0-9._-]{16,128}", gkey):
-                return self._json(
-                    {"error": "key 格式不对（id.secret）"},
-                    400)
-            try:
-                with _PROXY_LOCK:
-                    _save_env_var("ZHIPU_API_KEY", gkey)
-            except Exception as e:
-                return self._json(
-                    {"error": f"保存失败: {e!r}"}, 500)
-            if gkey:
-                os.environ["ZHIPU_API_KEY"] = gkey
-            else:
-                os.environ.pop("ZHIPU_API_KEY", None)
-            return self._json({"ok": True, "msg":
-                               "智谱 key 已保存，规划/复核"
-                               "GLM 竞速已启用" if gkey else
-                               "智谱 key 已清除，退回 Agnes"})
         if path == "/api/jobs":
             try:
                 length = int(self.headers.get("Content-Length", 0))
