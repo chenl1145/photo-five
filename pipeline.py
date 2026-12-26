@@ -811,7 +811,11 @@ class Job:
     def prepare(self, raw_bytes):
         img = Image.open(io.BytesIO(raw_bytes))
         img = ImageOps.exif_transpose(img).convert("RGB")
-        img.save(os.path.join(self.dir, "orig.png"), compress_level=1)
+        img.save(os.path.join(self.dir, "orig.jpg"), quality=88)
+        try:  # .35: pre-.34 orig.png duplicate residue
+            os.remove(os.path.join(self.dir, "orig.png"))
+        except OSError:
+            pass
         self.meta["orig_size"] = list(img.size)
         t = time.time()
         self.clean_base, how = self._remove_people(img)

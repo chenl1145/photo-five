@@ -300,3 +300,11 @@ SSE 非 data 行/流内 error/普通 JSON error 边界修复。
 打开失败兜底、规划 surface/element 禁区词与 zone id 碰撞、
 短句/重复句只降级该槽、极端比例 resize、orig 改 JPEG、
 poll 404 清旧任务、HTML no-store、正脸豁免按 placement。
+
+## .35（2026-12-26，Pickle seq1837 三隐患＋低项）
+
+find==-1 切片守卫、_json deepcopy 进重试、judge 竞速死变量
+primary 改 started 感知（延迟 alt 不挡备份、已发 fast 仍挡）；
+orig.png 旧残留清理（app+pipeline 统一 orig.jpg）；
+quota 按 attempt 记账（竞速每发+judge 每发）、accept/zip
+锁内快照、更新替换磁盘备份+冒烟校验回滚。

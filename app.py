@@ -26,6 +26,40 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 JOBS_DIR = os.path.join(ROOT, "jobs")
 JOBS = {}
 _QUOTA_LOCK = threading.Lock()
+
+
+def _bump_quota_file(name):
+    """Per-attempt quota accounting (.35): every spawned
+    generation attempt and every judge call bumps once, so the
+    daily count matches real API spend (3-key race = 3, CF
+    hedge = +1, thinking/fast/backup judge routes each +1),
+    not one per slot. Best-effort, never raises."""
+    try:
+        import datetime as _dt
+        os.makedirs(JOBS_DIR, exist_ok=True)
+        qpath = os.path.join(JOBS_DIR, "quota.json")
+        with _QUOTA_LOCK:
+            try:
+                q = json.load(open(qpath, encoding="utf-8"))
+                if not isinstance(q, dict):
+                    q = {}
+            except Exception:
+                q = {}
+            today = _dt.date.today().isoformat()
+            day = q.setdefault(today, {})
+            if not isinstance(day, dict):
+                day = q[today] = {}
+            try:
+                day[name] = int(day.get(name, 0)) + 1
+            except Exception:
+                day[name] = 1
+            tmp = qpath + "." + uuid.uuid4().hex + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(q, fh)
+            os.replace(tmp, qpath)
+    except Exception as e:
+        print(f"photo-five: quota bump failed {e!r}",
+              file=sys.stderr)
 _PROXY_LOCK = threading.Lock()
 _RUNNING_VERSION = None
 try:
@@ -656,13 +690,16 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
     results = {}   # prio -> (t_arrival, result, label)
     errors = []
     done = set()   # route indexes finished (ok or error)
-    # .34 (Pickle seq1834): delayed routes are not primary --
-    # a delay=10 alt-base route must not make the backup wait
-    # out its delay after both t0 primaries already errored.
-    primary = [i for i, r in enumerate(routes)
-               if r["prio"] < 2 and not r.get("delay")]
+    # .35 (Pickle seq1837): `primary` was dead -- the early-fire
+    # check below recomputed lower routes incl. delayed ones, so
+    # a delayed alt-base could still hold the backup. Track
+    # started routes: a delayed route only blocks a worse route
+    # once it has actually fired.
+    started = set()
 
     def _w(i, fn):
+        with cond:
+            started.add(i)
         try:
             r = fn()
             with cond:
@@ -686,7 +723,8 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
                     cond.notify_all()
                     return
                 lower = [j for j, r in enumerate(routes)
-                         if r["prio"] < routes[i]["prio"]]
+                         if r["prio"] < routes[i]["prio"]
+                         and (not r.get("delay") or j in started)]
                 if lower and all(j in done for j in lower):
                     break  # every better route errored: fire now
             if cancel_event is not None and cancel_event.is_set():
@@ -1268,10 +1306,11 @@ def _validate_plan(raw):
         _seen = set()
         for _i, _s in enumerate(clean_slots):
             if _s in _seen:
+                _lk = clean_slots[_i].find(" Placement lock")
                 clean_slots[_i] = (
                     _SAFE_LIGHTS_INDOOR if env == "indoor"
-                    else _SAFE_LIGHTS)[_i] + clean_slots[_i][
-                        clean_slots[_i].find(" Placement lock"):]
+                    else _SAFE_LIGHTS)[_i] + (
+                        clean_slots[_i][_lk:] if _lk >= 0 else "")
             _seen.add(clean_slots[_i])
     return {
         "env": env,
@@ -1346,6 +1385,7 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
     req = _ur.Request(
         base.rstrip("/") + "/chat/completions", data=body,
         headers=headers)
+    _bump_quota_file("agnes-judge")
     if not stream:
         with _p_urlopen(req, timeout) as resp:
             d = json.loads(resp.read(2_000_000))
@@ -1864,6 +1904,13 @@ class FusionJob:
             img = _im.convert("RGB")
         img.save(os.path.join(self.dir, "orig.jpg"),
                  quality=88)  # .34: was full-size PNG, slow+disk
+        # .35 (Pickle seq1837): drop the pre-.34 orig.png
+        # duplicate residue in this job dir (same base photo,
+        # full-size PNG left behind by older versions).
+        try:
+            os.remove(os.path.join(self.dir, "orig.png"))
+        except OSError:
+            pass
         w, h = img.size
         scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
         # is 1K-capped and uploads <=1024, a 2400px working base
@@ -2056,6 +2103,7 @@ class FusionJob:
             _diag_lock = threading.Lock()
             _diag_won = [False]
             def _clean_call():
+                self._bump_quota("agnes")
                 prov = _AG(timeout=55)
                 try:
                     img = prov.edit(self.base, prompt,
@@ -2336,6 +2384,7 @@ class FusionJob:
         """Whole-frame weather+people edit; internal locked-band diff."""
         import numpy as _np
         base = self.base
+        self._bump_quota("modelscope")
         img = _MS(timeout=600).edit(base, self._prompt(shot)).convert("RGB")
         if img.size != base.size:
             # 禁默默非等比拉伸（共识 seq1434：2000x1200→2048x1149 差
@@ -2380,30 +2429,11 @@ class FusionJob:
                 diag_sink.append(d)
 
     def _bump_quota(self, name):
-        try:
-            import datetime as _dt
-            qpath = os.path.join(JOBS_DIR, "quota.json")
-            with _QUOTA_LOCK:
-                q = {}
-                try:
-                    q = json.load(open(qpath, encoding="utf-8"))
-                    if not isinstance(q, dict):
-                        q = {}
-                except Exception:
-                    q = {}
-                today = _dt.date.today().isoformat()
-                day = q.setdefault(today, {})
-                day[name] = int(day.get(name, 0)) + 1
-                tmp = qpath + "." + uuid.uuid4().hex + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(q, fh)
-                os.replace(tmp, qpath)
-        except Exception as e:
-            print(f"photo-five: quota bump failed {e!r}",
-                  file=sys.stderr)
+        _bump_quota_file(name)
 
     def _provider_edit(self, name, shot, slot=0, base=None):
-        self._bump_quota(name)
+        # .35: quota bumps per spawned attempt below, not once
+        # per slot (race fires up to 3 Agnes + 1 CF).
         """One engine call, race by tier (.16, owner 2026-12-26
         Agnes-first, CF quality-for-speed not default):
         quality 稳质档 (default): Agnes RACE_AGNES_KEYS keys all
@@ -2498,6 +2528,7 @@ class FusionJob:
                 if self.cancel_event.is_set():
                     return  # .34: cancel stops new spawns
                 _spawned[kind] += 1
+                self._bump_quota(kind)
                 _orig_spawn(fn)
             try:
                 t0 = time.monotonic()
@@ -2558,12 +2589,14 @@ class FusionJob:
                             1 for e in _errors_snap if _is_429(e))
                     self._diag_tls.diag = _diag
         if name == "cloudflare":
+            self._bump_quota(name)
             prov = _CF()
             try:
                 return prov.edit(base, self._prompt(shot))
             finally:
                 self._diag_tls.diag = getattr(prov, "last_diag", None)
         if name == "modelscope":
+            self._bump_quota(name)
             return _MS(timeout=600).edit(base, self._prompt(shot))
         return _MOCK().edit(base, self._prompt(shot))
 
@@ -3230,8 +3263,11 @@ class FusionJob:
                     "clean_base_needs_review": bool(
                         self.meta.get("clean_base_needs_review")),
                     "visual_gate": slot.get("visual_gate"), "thumbnail_flag": slot.get("thumbnail_flag")}
+        with self._commit_lock:
+            _snap = copy.deepcopy(slot) \
+                if slot["status"] == "done" else None
         self._persist_meta()
-        return slot if slot["status"] == "done" else None
+        return _snap
 
     def cancel(self):
         self.cancel_event.set()
@@ -3258,8 +3294,23 @@ class FusionJob:
 
     def zip_bytes(self):
         import copy as _copy
+        # .35 accept/zip race: snapshot meta AND slot bytes under
+        # the commit lock, so a concurrent redraw/accept cannot
+        # swap a slot file between the status snapshot and the
+        # zip write (new image shipped under old meta).
+        _blobs = {}
         with self._commit_lock:
             meta = _copy.deepcopy(self.meta)
+            for i in range(1, 6):
+                if meta["slots"][i - 1]["status"] in (
+                        "done", "needs_review"):
+                    try:
+                        with open(os.path.join(
+                                self.dir, f"slot{i}.jpg"),
+                                "rb") as _fh:
+                            _blobs[i] = _fh.read()
+                    except OSError:
+                        pass
         ready = [i for i in range(1, 6)
                  if meta["slots"][i - 1]["status"]
                  in ("done", "needs_review")]
@@ -3275,10 +3326,9 @@ class FusionJob:
                 if meta["slots"][i - 1]["status"] not in (
                         "done", "needs_review"):
                     continue
-                p = os.path.join(self.dir, f"slot{i}.jpg")
-                try:
-                    z.write(p, f"slot{i}.jpg")
-                except (FileNotFoundError, OSError):
+                if i in _blobs:
+                    z.writestr(f"slot{i}.jpg", _blobs[i])
+                else:
                     missing.append(i)
             if missing:
                 z.writestr("MISSING.txt",
@@ -3609,17 +3659,45 @@ def _self_update_locked(check_id=None):
         return
     _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
     _backups = {}
+    _bak_dir = os.path.join(ROOT, ".upd-backup")
     try:
+        # .35: backups on disk too (crash mid-replace leaves a
+        # recoverable set, not just in-memory), then smoke-verify
+        # the replaced set on disk before declaring done.
+        os.makedirs(_bak_dir, exist_ok=True)
         for name in _order:
             cur = os.path.join(ROOT, name)
             if os.path.exists(cur):
                 with open(cur, "rb") as f:
                     _backups[name] = f.read()
+                with open(os.path.join(_bak_dir, name), "wb") as f:
+                    f.write(_backups[name])
         for name in _order:
             tmp = os.path.join(ROOT, name + ".upd")
             with open(tmp, "wb") as f:
                 f.write(staged[name])
             os.replace(tmp, os.path.join(ROOT, name))
+        import hashlib as _hl2
+        for name in _order:
+            with open(os.path.join(ROOT, name), "rb") as f:
+                _disk = f.read()
+            if _hl2.sha256(_disk).digest() != \
+                    _hl2.sha256(staged[name]).digest():
+                raise IOError(f"update smoke: {name} hash mismatch")
+            if name.endswith(".py"):
+                compile(_disk.decode("utf-8"), name, "exec")
+        if open(os.path.join(ROOT, "VERSION"),
+                encoding="utf-8").read().strip() != remote:
+            raise IOError("update smoke: VERSION mismatch")
+        for name in _order:
+            try:
+                os.remove(os.path.join(_bak_dir, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(_bak_dir)
+        except OSError:
+            pass
     except Exception as e:
         for name, data in _backups.items():
             try:
@@ -3779,15 +3857,25 @@ class Handler(BaseHTTPRequestHandler):
         # .34: slot threads mutate meta concurrently; a bare
         # dumps can hit "dictionary changed size" -> retry on a
         # deepcopy snapshot instead of 500ing the poll.
+        body = None
         for _try in range(5):
             try:
                 body = json.dumps(obj, ensure_ascii=False,
                                   default=str).encode()
                 break
             except RuntimeError:
-                if _try == 4:
-                    raise
-                obj = copy.deepcopy(obj)
+                # deepcopy itself can hit the same concurrent
+                # mutation (Pickle seq1837): keep it inside the
+                # retry, never let it 500 the poll.
+                try:
+                    obj = copy.deepcopy(obj)
+                except RuntimeError:
+                    continue
+        if body is None:
+            body = json.dumps(
+                {"error": "state busy, retry"},
+                ensure_ascii=False).encode()
+            code = 503
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
