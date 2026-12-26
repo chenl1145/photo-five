@@ -375,12 +375,19 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
         # locked only per seq1403); evidence numbers ride in the
         # fail strings.
         # low-res fallback (Pickle seq1453/1457): a degraded
-        # engine returning FEWER pixels than the base (carousel
+        # engine returning FEWER pixels than intended (carousel
         # slot5: Cloudflare 368x480 < base 380x492) must surface
         # as needs_review explicitly, not silently done and not
         # left for low_match to catch by luck. Area ratio <0.95
         # tolerates rounding; user can accept-override.
-        if w * h < 0.95 * base.size[0] * base.size[1]:
+        # Intended tier is the 1K cap (owner 2026-12-26 speed
+        # first): Agnes outputs ~1152 long edge, Cloudflare
+        # fallback <=1024, so for a big base the expectation is
+        # capped at 1024 long edge -- otherwise every intended
+        # 1K slot on a phone base flags needs_review. Small
+        # bases keep expectation = base size, unchanged.
+        _exp_s = min(1.0, 1024 / max(base.size))
+        if w * h < 0.95 * (base.size[0] * _exp_s) * (base.size[1] * _exp_s):
             fails.append(
                 f"low_res_fallback:out={w}x{h} "
                 f"base={base.size[0]}x{base.size[1]}")
