@@ -211,5 +211,43 @@ finally:
     _prov._tls_connect = _orig_tls
     _prov.http.client.HTTPSConnection = _orig_conn
 
+# Pickle seq1776 #1: race fan-out capped by configured keys
+class _FakeAG:
+    def __init__(self, keys): self.keys = keys
+_real_AG = app._AG
+for _keys, _want in (([], 1), (['a'], 1), (['a', 'b'], 2),
+                     (['a', 'b', 'c', 'd'], 3)):
+    app._AG = lambda timeout=55, k=_keys: _FakeAG(k)
+    check(f'race fan-out cap keys={len(_keys)} -> {_want}',
+          app._race_agnes_n() == _want)
+app._AG = _real_AG
+
+# Pickle seq1776 #2: late failed clean threads must not
+# overwrite the winner's clean_diag
+class _CleanAG:
+    keys = ['a', 'b', 'c']
+    def __init__(self, timeout=55):
+        self.last_diag = None
+    def edit(self, base, prompt, slot=None):
+        if slot == 0:
+            self.last_diag = {'winner': True}
+            return Image.new('RGB', (64, 48))
+        time.sleep(0.3)
+        self.last_diag = {'winner': False}
+        raise RuntimeError('late loser')
+_job = app.FusionJob('cd', tempfile.mkdtemp())
+_job.base = Image.new('RGB', (64, 48))
+_real_detr = app._detr_person_count
+app._AG = _CleanAG
+app._detr_person_count = lambda img: 0
+try:
+    _job._do_clean_edit([(0, 0, 10, 10)], 0.5)
+    time.sleep(0.6)  # let late losers land
+    check('clean_diag stays winner after late failures',
+          _job.meta.get('clean_diag') == {'winner': True})
+finally:
+    app._AG = _real_AG
+    app._detr_person_count = _real_detr
+
 print('FAILURES:', fails if fails else 'none')
 sys.exit(1 if fails else 0)
