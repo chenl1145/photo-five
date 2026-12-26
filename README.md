@@ -261,3 +261,17 @@ stand_zones（已有可站/坐/靠/走区域：电梯里/门前、长椅、
 （换变体+修正句），仍不合格标 needs_review；uncertain 标
 needs_review 不重抽；超时/失败标「视觉未验」放行不静默、
 不拖整组（信号量 3、预算 10s，PHOTO_FIVE_REVIEW=off 可关）。
+
+## 智谱 GLM 判断竞速（.30，2026-12-26 主人批准）
+
+界面填智谱 API key（只存本机 .env 的 ZHIPU_API_KEY，不进
+代码/仓库，含 key 的 exe/.env 不要外传）后，场景规划与
+出图复核由 GLM-5.3-Flash（reasoning_effort=low）与 Agnes
+竞速：Agnes 先发，4s 未回 GLM 才发，谁先判完用谁，失败
+自动回退 Agnes，不拖整组。实测（2026-12-26）：GLM-5.3-Flash
+规划 12.9s/复核 5.4s 判断正确，glm-4.5v 12–17s，
+glm-4.6v-flash 免费但 27–39s 且易 429；Agnes 规划
+2.5–5.7s 仍是主力，GLM 是 Agnes 慢/429/挂时的第二判断。
+费用：GLM-5.3-Flash 约 2.6k tokens/次规划（资源包/按量
+约 0.003 元），错峰竞速只在 Agnes 慢时才花。底图会发智谱
+做判断。PHOTO_FIVE_GLM=off 可关，界面清空 key 亦可。
