@@ -179,14 +179,16 @@ DETR 多人闸 + Haar 正脸闸（skipped 降级 needs_review 不标 done）
 
 ## 自动更新（Pickle seq1757 补记）
 
-启动时后台查 5 个更新源（jsdelivr/fastly/gcore/statically/raw）的
-`VERSION`，取最新；有新版则从**单一源**整套下载 11 文件
-（app/providers/pipeline/fusion_v3/shots_v4/error_rules/hedge/
-lockback/scene_check/README/VERSION），校验 staged VERSION 与
-公告版本一致且全部 .py 可编译后才逐个原子替换，防 CDN 缓存
-不同步拼出混版。页面顶部显示更新状态，失败不静默。下载完成
-**必须关掉 exe 再双击重启**才生效；更新不阻塞生成，刚重开就
-拖图跑的可能仍是旧版，看页面版本号确认。
+启动立刻查、之后每 10 分钟查，页面顶部有「立即检测更新」按钮；
+7 个更新源并行查（中转 Worker/gh-proxy/jsdelivr/fastly/gcore/
+statically/raw），取最新，逐源结果（版本/不通）显示在状态里，
+失败不静默。镜像源常滞后数个版本，只有中转/raw/gh-proxy 是
+实时的。有新版则从**单一源**整套下载 11 文件 + `manifest.json`，
+Ed25519 签名清单校验（版本+逐文件 sha256，公钥内嵌 app.py）
+通过且全部 .py 可编译后才逐个原子替换、VERSION 最后、失败
+回滚；公共代理/镜像投毒或混版整套拒绝。更新下载走与生成
+相同的代理（PHOTO_FIVE_PROXY/系统代理/socks5）。下载完成
+**必须关掉 exe 再双击重启**才生效；更新不阻塞生成。
 
 ## 最快档（.15，2026-12-26 主人令「只要快」）
 
