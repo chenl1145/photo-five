@@ -529,8 +529,3 @@
              try:
                  conn.request("POST", path, body=body, headers={
                      "Content-Type": "application/json",
---- a/VERSION
-+++ b/VERSION
-@@ -1 +1 @@
--2026.12.26.15
-+2026.12.26.17
