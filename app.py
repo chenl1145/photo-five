@@ -42,11 +42,16 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 <p>模式：
 <label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
 <label><input type=radio name=mode value=multi> 多机位（换左右/远近/天气，底图只作地点参考）</label></p>
+<p>档位：
+<label><input type=radio name=tier value=quality checked> 稳质档（默认，Agnes 三 key 齐发优先，Cloudflare 只兜底）</label>
+<label><input type=radio name=tier value=fast> 最快档（Cloudflare 先发竞速，快但画质弱）</label></p>
 <p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
 <p id=modeTip></p><p id=cleanWarn style="color:#fc9"></p>
 <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
 <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
 <p class=st id=proxyInfo></p>
+<p class=st>Agnes 连不上时：先点「测连通」看三条路（直连.com/.cn/中转）哪条通；有本地节点填这里（例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，留空=系统代理，none=直连）：
+<input id=proxyInput size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
 <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
 <script>
 let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -83,12 +88,13 @@ async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
  window.scrollTo({top:0,behavior:'smooth'});
  try{
   const mode=document.querySelector('input[name=mode]:checked').value;
-  const r=await fetch('/api/jobs?mode='+mode,{method:'POST',body:await f.arrayBuffer(),
+  const tier=document.querySelector('input[name=tier]:checked').value;
+  const r=await fetch('/api/jobs?mode='+mode+'&tier='+tier,{method:'POST',body:await f.arrayBuffer(),
     headers:{'Content-Type':f.type||'application/octet-stream'}});
   const j=await r.json();
   if(seq!==uploadSeq)return;
   if(!r.ok||!j.job_id)throw new Error(j.error||('HTTP '+r.status));
-  jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
+  jobId=j.job_id; jobMode=mode; baseInfo='通道: '+j.provider_label+' · 档位:'+(tier==='fast'?'最快档(CF优先)':'稳质档(Agnes优先)')+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
   render(j); timer=setInterval(poll,2000);poll();
  }catch(err){if(seq===uploadSeq)info.textContent='这张底图没启动成功：'+err.message+'，再拖一次即可';}}
 async function poll(){const id=jobId;if(!id)return;const r=await fetch('/api/jobs/'+id);const j=await r.json();if(id!==jobId)return;render(j);
@@ -125,6 +131,8 @@ document.getElementById('copyDiag').onclick=async()=>{const j=lastJob;let t='pho
   j.slots.forEach(s=>{t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\n';});}
  try{await navigator.clipboard.writeText(t);info.textContent='诊断已复制，粘贴发回来即可';}
  catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();info.textContent='诊断已复制（兼容模式）';}};
+document.getElementById('proxySave').onclick=async()=>{const v=document.getElementById('proxyInput').value.trim();const r=await fetch('/api/proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({proxy:v})});const d=await r.json();document.getElementById('connResult').textContent=d.msg||d.error||'';chkUpd();};
+document.getElementById('connTest').onclick=async()=>{const el=document.getElementById('connResult');el.textContent='测连通中…';try{const r=await fetch('/api/connect-test');const d=await r.json();el.textContent=d.results.map(x=>x.host+': '+(x.ok?('通 '+x.ms+'ms'):('不通'))).join(' · ');}catch(e){el.textContent='测连通失败: '+e.message;}};
 </script></html>"""
 
 
@@ -273,11 +281,17 @@ def _is_429(exc):
 # degrade to Cloudflare low-res fallback).
 AGNES_429_BACKOFF_S = float(os.environ.get(
     "PHOTO_FIVE_429_BACKOFF_S", "2"))
-# .15 fastest race stages (seconds from slot start)
-RACE_AGNES_AFTER_S = 6.0  # CF first (.15 fastest)
+# Race stages (seconds from slot start). .16 owner decision
+# 2026-12-26: default 稳质档 = Agnes first (3 keys fired at t0
+# per slot, first success wins), Cloudflare only a delayed
+# hedge -- CF quality-for-speed is NOT the default. 最快档
+# keeps the .15 CF-first race as an explicit opt-in.
+RACE_AGNES_KEYS = 3          # quality tier: keys fired at t0
+RACE_CF_HEDGE_AFTER_S = 20.0  # quality tier: CF hedge delay
+RACE_AGNES_AFTER_S = 6.0     # fast tier: CF first (.15)
 RACE_AGNES_DUP_AFTER_S = 16.0
 RACE_MAX_WAIT_S = 56.0
-CLEAN_HEDGE_AFTER_S = 10.0
+CLEAN_HEDGE_AFTER_S = 10.0   # fast tier clean hedge
 
 
 # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
@@ -391,8 +405,49 @@ class _AttemptSlots:
             return slot
 
 
+def _race_first(fns, max_wait=45.0):
+    """Fire all fns at t0 concurrently, first success wins
+    (.16 clean 3-key race). Losers are daemon threads, abandoned
+    (their quota is spent -- explicit trade, free tier).
+    All fail -> prefer a 429 error, else first error."""
+    results, errors = [], []
+    cond = threading.Condition()
+    alive = [len(fns)]
+    def _w(fn):
+        try:
+            r = fn()
+            with cond:
+                if not results:
+                    results.append(r)
+        except Exception as e:  # noqa: BLE001
+            with cond:
+                errors.append(e)
+        finally:
+            with cond:
+                alive[0] -= 1
+                cond.notify_all()
+    for fn in fns:
+        threading.Thread(target=_w, args=(fn,), daemon=True).start()
+    deadline = time.monotonic() + max_wait
+    with cond:
+        while not results and alive[0] > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            cond.wait(left)
+        if results:
+            return results[0]
+        if errors and alive[0] == 0:
+            for e in errors:
+                if _is_429(e):
+                    raise e
+            raise errors[0]
+    raise TimeoutError(f"race exceeded {max_wait}s")
+
+
 class FusionJob:
-    def __init__(self, job_id, workdir, mode="locked", gates_enabled=True):
+    def __init__(self, job_id, workdir, mode="locked", gates_enabled=True,
+                 speed_tier="quality"):
         # Owner seq1508: gates always on, no switch (page/env/
         # param all ignored); they only flag needs_review and
         # never block zip download (Pickle seq1509).
@@ -400,6 +455,10 @@ class FusionJob:
         self.id = job_id
         self.dir = workdir
         self.mode = mode if mode in ("locked", "multi") else "locked"
+        # .16: 稳质档 quality (Agnes 3-key race, CF hedge only)
+        # is the default; 最快档 fast (CF-first) is opt-in.
+        self.speed_tier = speed_tier if speed_tier in (
+            "quality", "fast") else "quality"
         os.makedirs(workdir, exist_ok=True)
         self.lock = threading.Lock()
         # Per-slot single-flight (Cue seq1367): a second redraw of a
@@ -440,7 +499,7 @@ class FusionJob:
         # Default Agnes; ModelScope only when explicitly chosen or
         # as last-resort fallback, never default (owner 2026-12-25).
         _labels = {
-            "agnes": "Agnes agnes-image-2.1-flash（默认主引擎，免费五张并发；Cloudflare兜底，魔搭仅最后兜底）",
+            "agnes": "Agnes agnes-image-2.1-flash（稳质档默认：三key齐发竞速，Cloudflare延迟兜底；最快档CF先发）",
             "cloudflare": "Cloudflare FLUX.2 klein（PHOTO_FIVE_PROVIDER 指定；Agnes/魔搭兜底）",
             "modelscope": "ModelScope（PHOTO_FIVE_PROVIDER 指定，慢速精出；不作默认）",
             "mock": "Mock 合成（离线自测，非 AI 生成）",
@@ -453,6 +512,7 @@ class FusionJob:
                      "provider_label": _labels[self.provider_name],
                      "fallback_providers": [],
                      "pipeline": "fusion-" + self.mode,
+                     "speed_tier": self.speed_tier,
                      "gates_enabled": self.gates_enabled,
                      # seq1452/1457 P0: slot status alone is NOT
                      # "gates done" -- a poller snapshot taken
@@ -714,8 +774,15 @@ class FusionJob:
                 finally:
                     if getattr(prov, "last_diag", None):
                         self.meta["clean_diag"] = prov.last_diag
-            img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S, HedgeBudget(max_hedges=1),
-                             max_wait=45.0).convert("RGB")
+            if self.speed_tier == "quality":
+                # .16: clean also 3 keys at t0, first wins.
+                img = _race_first(
+                    [_clean_call] * RACE_AGNES_KEYS,
+                    max_wait=45.0).convert("RGB")
+            else:
+                img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S,
+                                 HedgeBudget(max_hedges=1),
+                                 max_wait=45.0).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
             self.clean_base_img = img
             if not getattr(self, "_slots_started", False):
@@ -803,17 +870,22 @@ class FusionJob:
                 diag_sink.append(d)
 
     def _provider_edit(self, name, shot, slot=0, base=None):
-        """One engine call. .15 fastest race for Agnes primary:
-        Cloudflare at t0, Agnes at +6s if CF has not landed,
-        Agnes duplicate at +16s (CF single measured 4.3-5.1s,
-        five concurrent 7.7s whole group vs Agnes 1K single
-        16.4s; owner 2026-12-26 'only fast, fastest' -- CF
-        quality is visibly weaker: input <512, oversaturated,
-        softer, and CF burns ~91/day quota = ~18 groups/day,
-        after which Agnes hedge path carries the group. That
-        is the explicit speed trade.)
-        First success wins. Diag = earliest SUCCESSFUL attempt
-        (Pickle seq1757: _sink[-1] could be the loser)."""
+        """One engine call, race by tier (.16, owner 2026-12-26
+        Agnes-first, CF quality-for-speed not default):
+        quality 稳质档 (default): Agnes RACE_AGNES_KEYS keys all
+        fired at t0 per slot (distinct keys via _AttemptSlots),
+        first success wins; Cloudflare only as delayed hedge at
+        +RACE_CF_HEDGE_AFTER_S, or immediately if every Agnes
+        attempt already failed (connect/429 -- no triple wait:
+        attempts run in parallel and the endpoint probe /
+        circuit breaker fail fast). Probe 2026-12-26: 15
+        concurrent (5/key) zero 429, per-slot winners
+        17.8-25.4s, group ~25s vs .14 Agnes path 42s and .15
+        CF-first 12.7s. Burns ~3x free Agnes quota per slot.
+        fast 最快档 (opt-in): .15 CF at t0, Agnes +6s, Agnes
+        duplicate +16s.
+        Diag = earliest SUCCESSFUL attempt (Pickle seq1757),
+        enriched with race counts (spawned / 429s)."""
         base = base if base is not None else self.base
         if name == "agnes":
             if self._agnes_down.is_set():
@@ -879,19 +951,41 @@ class FusionJob:
                             break
                         cond.wait(left)
                     return bool(results) or alive[0] == 0
+            _spawned = {"agnes": 0, "cloudflare": 0}
+            _orig_spawn = _spawn
+            def _spawn_counted(fn, kind):
+                _spawned[kind] += 1
+                _orig_spawn(fn)
             try:
                 t0 = time.monotonic()
-                _cf_first = _CF().available()
-                _spawn(_cf_call if _cf_first else _agnes_call)
-                # stage 2 at +6s (or fast-fail): the other engine
-                if not _wait_until(t0 + RACE_AGNES_AFTER_S):
-                    _spawn(_agnes_call if _cf_first else _cf_call)
-                    # stage 3 at +16s: Agnes duplicate across keys
-                    if not _wait_until(t0 + RACE_AGNES_DUP_AFTER_S):
-                        _spawn(_agnes_call)
-                elif not results and errors:
-                    # first engine settled failed: other now
-                    _spawn(_agnes_call if _cf_first else _cf_call)
+                _cf_avail = _CF().available()
+                if self.speed_tier == "quality":
+                    # Agnes 3 keys at t0; CF delayed hedge only.
+                    for _ in range(RACE_AGNES_KEYS):
+                        _spawn_counted(_agnes_call, "agnes")
+                    if not _wait_until(t0 + RACE_CF_HEDGE_AFTER_S):
+                        if _cf_avail:
+                            _spawn_counted(_cf_call, "cloudflare")
+                    elif not results and errors and _cf_avail:
+                        # all Agnes settled failed fast: CF now,
+                        # do not wait out the hedge delay
+                        _spawn_counted(_cf_call, "cloudflare")
+                else:
+                    _cf_first = _cf_avail
+                    _spawn_counted(
+                        _cf_call if _cf_first else _agnes_call,
+                        "cloudflare" if _cf_first else "agnes")
+                    if not _wait_until(t0 + RACE_AGNES_AFTER_S):
+                        _spawn_counted(
+                            _agnes_call if _cf_first else _cf_call,
+                            "agnes" if _cf_first else "cloudflare")
+                        if not _wait_until(
+                                t0 + RACE_AGNES_DUP_AFTER_S):
+                            _spawn_counted(_agnes_call, "agnes")
+                    elif not results and errors:
+                        _spawn_counted(
+                            _agnes_call if _cf_first else _cf_call,
+                            "agnes" if _cf_first else "cloudflare")
                 _wait_until(t0 + RACE_MAX_WAIT_S)
                 with cond:
                     if results:
@@ -906,9 +1000,15 @@ class FusionJob:
             finally:
                 with _sink_lock:
                     ok_diags = [d for _t, ok, d in sorted(_sink) if ok]
-                    self._diag_tls.diag = (
-                        ok_diags[0] if ok_diags else
-                        (_sink[-1][2] if _sink else None))
+                    _diag = (ok_diags[0] if ok_diags else
+                             (_sink[-1][2] if _sink else None))
+                    if _diag is not None:
+                        _diag = dict(_diag)
+                        _diag["race_tier"] = self.speed_tier
+                        _diag["race_spawned"] = dict(_spawned)
+                        _diag["race_429"] = sum(
+                            1 for e in errors if _is_429(e))
+                    self._diag_tls.diag = _diag
         if name == "cloudflare":
             prov = _CF()
             try:
@@ -1669,6 +1769,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({**UPDATE_STATUS,
                                "proxy": _proxy_display(
                                    _resolve_proxy())})
+        if path == "/api/connect-test":
+            from providers import _tls_connect, resolve_proxy
+            hosts = ["apihub.agnes-ai.com", "apihub.agnes-ai.cn",
+                     "agnes-relay.1006116687.workers.dev"]
+            results = []
+            def _probe(h):
+                t0 = time.monotonic()
+                try:
+                    sock = _tls_connect(h, 443, 5, resolve_proxy(h))
+                    sock.close()
+                    results.append({"host": h, "ok": True,
+                                    "ms": int((time.monotonic()-t0)*1000)})
+                except Exception as e:
+                    results.append({"host": h, "ok": False,
+                                    "error": str(e)[:120]})
+            ths = [threading.Thread(target=_probe, args=(h,))
+                   for h in hosts]
+            [th.start() for th in ths]
+            [th.join(6) for th in ths]
+            order = {h: i for i, h in enumerate(hosts)}
+            results.sort(key=lambda x: order[x["host"]])
+            return self._json({"results": results})
         if path == "/api/quota":
             import datetime
             qpath = os.path.join(JOBS_DIR, "quota.json")
@@ -1726,6 +1848,40 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
+        if path == "/api/proxy":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json({"error": "bad json"}, 400)
+            proxy = str(payload.get("proxy", "")).strip()
+            if proxy and not re.match(
+                    r"^(https?|socks5)://[\w.\-]+:\d+$", proxy) \
+                    and proxy.lower() != "none":
+                return self._json(
+                    {"error": "代理格式不对，例 http://127.0.0.1:7890"}, 400)
+            envp = os.path.join(ROOT, ".env")
+            lines = []
+            try:
+                lines = [ln for ln in open(envp)
+                         if not ln.startswith("PHOTO_FIVE_PROXY=")]
+            except OSError:
+                pass
+            if proxy:
+                lines.append(f"PHOTO_FIVE_PROXY={proxy}\n")
+                os.environ["PHOTO_FIVE_PROXY"] = proxy
+            else:
+                os.environ.pop("PHOTO_FIVE_PROXY", None)
+            with open(envp, "w") as fh:
+                fh.writelines(lines)
+            try:
+                from providers import AgnesProvider
+                AgnesProvider._endpoint_cache = None
+            except Exception:
+                pass
+            return self._json({"ok": True, "msg":
+                               "代理已保存: " + (proxy or "系统代理")
+                               + "，点测连通验证"})
         if path == "/api/jobs":
             try:
                 length = int(self.headers.get("Content-Length", 0))
@@ -1740,7 +1896,9 @@ class Handler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs
             qs = parse_qs(urlparse(self.path).query)
             mode = qs.get("mode", ["locked"])[0]
-            job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id), mode)
+            tier = qs.get("tier", ["quality"])[0]
+            job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id),
+                            mode, speed_tier=tier)
             JOBS[job_id] = job
             try:
                 job.prepare(raw)
