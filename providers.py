@@ -989,23 +989,56 @@ class AgnesProvider:
                     sock = _tls_connect(host, 443,
                                         self.connect_timeout, proxy)
                 except Exception as e:
-                    self._invalidate_endpoint(base)
-                    self.last_diag = {
-                        "provider": "agnes", "endpoint": host,
-                        "connect_ms": int((time.monotonic() - t_c) * 1000),
-                        "gen_ms": None,
-                        "proxy": proxy_display(proxy),
-                        "error": f"connect: {e}"}
-                    raise ProviderError(
-                        f"Agnes connect failed ({host} via "
-                        f"{proxy_display(proxy)}): {e}",
-                        retryable=True, kind="connect")
-                connect_ms = int((time.monotonic() - t_c) * 1000)
-                sock.settimeout(self.timeout)
-                conn = http.client.HTTPSConnection(
-                    host, timeout=self.timeout)
-                conn.sock = sock
-                pooled = False
+                    # Cached winner died: invalidate + re-probe
+                    # the other endpoint once (Pickle seq1771,
+                    # .14 behaviour lost in .15) instead of
+                    # circuit-breaking the whole batch. Probe
+                    # races both bases; survivor's socket is
+                    # handed over for this request.
+                    if _try == 0:
+                        self._invalidate_endpoint(base)
+                        try:
+                            _b2, _s2, _ms2, _p2 = \
+                                self._pick_endpoint()
+                        except Exception:
+                            _b2 = _s2 = None
+                        if _s2 is not None:
+                            base, proxy = _b2, _p2
+                            host = urlparse(base).hostname
+                            path = (urlparse(base).path
+                                    + "/images/generations")
+                            connect_ms = _ms2
+                            _s2.settimeout(self.timeout)
+                            conn = http.client.HTTPSConnection(
+                                host, timeout=self.timeout)
+                            conn.sock = _s2
+                            pooled = False
+                        else:
+                            if _s2 is not None:
+                                _s2.close()
+                    if conn is not None:
+                        pass  # reprobe survivor: fall to request
+                    else:
+                        self._invalidate_endpoint(base)
+                        self.last_diag = {
+                            "provider": "agnes", "endpoint": host,
+                            "connect_ms": int(
+                                (time.monotonic() - t_c) * 1000),
+                            "gen_ms": None,
+                            "proxy": proxy_display(proxy),
+                            "error": f"connect: {e}"}
+                        raise ProviderError(
+                            f"Agnes connect failed ({host} via "
+                            f"{proxy_display(proxy)}): {e}",
+                            retryable=True, kind="connect")
+                if conn is None:  # not reprobe survivor above
+                    connect_ms = int(
+                        (time.monotonic() - t_c) * 1000)
+                    sock.settimeout(self.timeout)
+                    conn = http.client.HTTPSConnection(
+                        host, timeout=self.timeout)
+                    conn.sock = sock
+                    pooled = False
             try:
                 conn.request("POST", path, body=body, headers={
                     "Content-Type": "application/json",
