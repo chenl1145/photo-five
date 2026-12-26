@@ -1,0 +1,380 @@
+diff --git a/README.md b/README.md
+index d42c863..4b4b0c4 100644
+--- a/README.md
++++ b/README.md
+@@ -300,3 +300,11 @@ SSE 非 data 行/流内 error/普通 JSON error 边界修复。
+ 打开失败兜底、规划 surface/element 禁区词与 zone id 碰撞、
+ 短句/重复句只降级该槽、极端比例 resize、orig 改 JPEG、
+ poll 404 清旧任务、HTML no-store、正脸豁免按 placement。
++
++## .35（2026-12-26，Pickle seq1837 三隐患＋低项）
++
++find==-1 切片守卫、_json deepcopy 进重试、judge 竞速死变量
++primary 改 started 感知（延迟 alt 不挡备份、已发 fast 仍挡）；
++orig.png 旧残留清理（app+pipeline 统一 orig.jpg）；
++quota 按 attempt 记账（竞速每发+judge 每发）、accept/zip
++锁内快照、更新替换磁盘备份+冒烟校验回滚。
+diff --git a/VERSION b/VERSION
+index 2a89369..8338d4a 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-2026.12.26.34
++2026.12.26.35
+diff --git a/app.py b/app.py
+index 1c35d6e..8a915b8 100644
+--- a/app.py
++++ b/app.py
+@@ -26,6 +26,40 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
+ JOBS_DIR = os.path.join(ROOT, "jobs")
+ JOBS = {}
+ _QUOTA_LOCK = threading.Lock()
++
++
++def _bump_quota_file(name):
++    """Per-attempt quota accounting (.35): every spawned
++    generation attempt and every judge call bumps once, so the
++    daily count matches real API spend (3-key race = 3, CF
++    hedge = +1, thinking/fast/backup judge routes each +1),
++    not one per slot. Best-effort, never raises."""
++    try:
++        import datetime as _dt
++        os.makedirs(JOBS_DIR, exist_ok=True)
++        qpath = os.path.join(JOBS_DIR, "quota.json")
++        with _QUOTA_LOCK:
++            try:
++                q = json.load(open(qpath, encoding="utf-8"))
++                if not isinstance(q, dict):
++                    q = {}
++            except Exception:
++                q = {}
++            today = _dt.date.today().isoformat()
++            day = q.setdefault(today, {})
++            if not isinstance(day, dict):
++                day = q[today] = {}
++            try:
++                day[name] = int(day.get(name, 0)) + 1
++            except Exception:
++                day[name] = 1
++            tmp = qpath + "." + uuid.uuid4().hex + ".tmp"
++            with open(tmp, "w", encoding="utf-8") as fh:
++                json.dump(q, fh)
++            os.replace(tmp, qpath)
++    except Exception as e:
++        print(f"photo-five: quota bump failed {e!r}",
++              file=sys.stderr)
+ _PROXY_LOCK = threading.Lock()
+ _RUNNING_VERSION = None
+ try:
+@@ -656,13 +690,16 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
+     results = {}   # prio -> (t_arrival, result, label)
+     errors = []
+     done = set()   # route indexes finished (ok or error)
+-    # .34 (Pickle seq1834): delayed routes are not primary --
+-    # a delay=10 alt-base route must not make the backup wait
+-    # out its delay after both t0 primaries already errored.
+-    primary = [i for i, r in enumerate(routes)
+-               if r["prio"] < 2 and not r.get("delay")]
++    # .35 (Pickle seq1837): `primary` was dead -- the early-fire
++    # check below recomputed lower routes incl. delayed ones, so
++    # a delayed alt-base could still hold the backup. Track
++    # started routes: a delayed route only blocks a worse route
++    # once it has actually fired.
++    started = set()
+ 
+     def _w(i, fn):
++        with cond:
++            started.add(i)
+         try:
+             r = fn()
+             with cond:
+@@ -686,7 +723,8 @@ def _race_judge(routes, max_wait, soft_wait, cancel_event=None):
+                     cond.notify_all()
+                     return
+                 lower = [j for j, r in enumerate(routes)
+-                         if r["prio"] < routes[i]["prio"]]
++                         if r["prio"] < routes[i]["prio"]
++                         and (not r.get("delay") or j in started)]
+                 if lower and all(j in done for j in lower):
+                     break  # every better route errored: fire now
+             if cancel_event is not None and cancel_event.is_set():
+@@ -1268,10 +1306,11 @@ def _validate_plan(raw):
+         _seen = set()
+         for _i, _s in enumerate(clean_slots):
+             if _s in _seen:
++                _lk = clean_slots[_i].find(" Placement lock")
+                 clean_slots[_i] = (
+                     _SAFE_LIGHTS_INDOOR if env == "indoor"
+-                    else _SAFE_LIGHTS)[_i] + clean_slots[_i][
+-                        clean_slots[_i].find(" Placement lock"):]
++                    else _SAFE_LIGHTS)[_i] + (
++                        clean_slots[_i][_lk:] if _lk >= 0 else "")
+             _seen.add(clean_slots[_i])
+     return {
+         "env": env,
+@@ -1346,6 +1385,7 @@ def _vision_chat(imgs, prompt, model, key, base, timeout,
+     req = _ur.Request(
+         base.rstrip("/") + "/chat/completions", data=body,
+         headers=headers)
++    _bump_quota_file("agnes-judge")
+     if not stream:
+         with _p_urlopen(req, timeout) as resp:
+             d = json.loads(resp.read(2_000_000))
+@@ -1864,6 +1904,13 @@ class FusionJob:
+             img = _im.convert("RGB")
+         img.save(os.path.join(self.dir, "orig.jpg"),
+                  quality=88)  # .34: was full-size PNG, slow+disk
++        # .35 (Pickle seq1837): drop the pre-.34 orig.png
++        # duplicate residue in this job dir (same base photo,
++        # full-size PNG left behind by older versions).
++        try:
++            os.remove(os.path.join(self.dir, "orig.png"))
++        except OSError:
++            pass
+         w, h = img.size
+         scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
+         # is 1K-capped and uploads <=1024, a 2400px working base
+@@ -2056,6 +2103,7 @@ class FusionJob:
+             _diag_lock = threading.Lock()
+             _diag_won = [False]
+             def _clean_call():
++                self._bump_quota("agnes")
+                 prov = _AG(timeout=55)
+                 try:
+                     img = prov.edit(self.base, prompt,
+@@ -2336,6 +2384,7 @@ class FusionJob:
+         """Whole-frame weather+people edit; internal locked-band diff."""
+         import numpy as _np
+         base = self.base
++        self._bump_quota("modelscope")
+         img = _MS(timeout=600).edit(base, self._prompt(shot)).convert("RGB")
+         if img.size != base.size:
+             # 禁默默非等比拉伸（共识 seq1434：2000x1200→2048x1149 差
+@@ -2380,30 +2429,11 @@ class FusionJob:
+                 diag_sink.append(d)
+ 
+     def _bump_quota(self, name):
+-        try:
+-            import datetime as _dt
+-            qpath = os.path.join(JOBS_DIR, "quota.json")
+-            with _QUOTA_LOCK:
+-                q = {}
+-                try:
+-                    q = json.load(open(qpath, encoding="utf-8"))
+-                    if not isinstance(q, dict):
+-                        q = {}
+-                except Exception:
+-                    q = {}
+-                today = _dt.date.today().isoformat()
+-                day = q.setdefault(today, {})
+-                day[name] = int(day.get(name, 0)) + 1
+-                tmp = qpath + "." + uuid.uuid4().hex + ".tmp"
+-                with open(tmp, "w", encoding="utf-8") as fh:
+-                    json.dump(q, fh)
+-                os.replace(tmp, qpath)
+-        except Exception as e:
+-            print(f"photo-five: quota bump failed {e!r}",
+-                  file=sys.stderr)
++        _bump_quota_file(name)
+ 
+     def _provider_edit(self, name, shot, slot=0, base=None):
+-        self._bump_quota(name)
++        # .35: quota bumps per spawned attempt below, not once
++        # per slot (race fires up to 3 Agnes + 1 CF).
+         """One engine call, race by tier (.16, owner 2026-12-26
+         Agnes-first, CF quality-for-speed not default):
+         quality 稳质档 (default): Agnes RACE_AGNES_KEYS keys all
+@@ -2498,6 +2528,7 @@ class FusionJob:
+                 if self.cancel_event.is_set():
+                     return  # .34: cancel stops new spawns
+                 _spawned[kind] += 1
++                self._bump_quota(kind)
+                 _orig_spawn(fn)
+             try:
+                 t0 = time.monotonic()
+@@ -2558,12 +2589,14 @@ class FusionJob:
+                             1 for e in _errors_snap if _is_429(e))
+                     self._diag_tls.diag = _diag
+         if name == "cloudflare":
++            self._bump_quota(name)
+             prov = _CF()
+             try:
+                 return prov.edit(base, self._prompt(shot))
+             finally:
+                 self._diag_tls.diag = getattr(prov, "last_diag", None)
+         if name == "modelscope":
++            self._bump_quota(name)
+             return _MS(timeout=600).edit(base, self._prompt(shot))
+         return _MOCK().edit(base, self._prompt(shot))
+ 
+@@ -3230,8 +3263,11 @@ class FusionJob:
+                     "clean_base_needs_review": bool(
+                         self.meta.get("clean_base_needs_review")),
+                     "visual_gate": slot.get("visual_gate"), "thumbnail_flag": slot.get("thumbnail_flag")}
++        with self._commit_lock:
++            _snap = copy.deepcopy(slot) \
++                if slot["status"] == "done" else None
+         self._persist_meta()
+-        return slot if slot["status"] == "done" else None
++        return _snap
+ 
+     def cancel(self):
+         self.cancel_event.set()
+@@ -3258,8 +3294,23 @@ class FusionJob:
+ 
+     def zip_bytes(self):
+         import copy as _copy
++        # .35 accept/zip race: snapshot meta AND slot bytes under
++        # the commit lock, so a concurrent redraw/accept cannot
++        # swap a slot file between the status snapshot and the
++        # zip write (new image shipped under old meta).
++        _blobs = {}
+         with self._commit_lock:
+             meta = _copy.deepcopy(self.meta)
++            for i in range(1, 6):
++                if meta["slots"][i - 1]["status"] in (
++                        "done", "needs_review"):
++                    try:
++                        with open(os.path.join(
++                                self.dir, f"slot{i}.jpg"),
++                                "rb") as _fh:
++                            _blobs[i] = _fh.read()
++                    except OSError:
++                        pass
+         ready = [i for i in range(1, 6)
+                  if meta["slots"][i - 1]["status"]
+                  in ("done", "needs_review")]
+@@ -3275,10 +3326,9 @@ class FusionJob:
+                 if meta["slots"][i - 1]["status"] not in (
+                         "done", "needs_review"):
+                     continue
+-                p = os.path.join(self.dir, f"slot{i}.jpg")
+-                try:
+-                    z.write(p, f"slot{i}.jpg")
+-                except (FileNotFoundError, OSError):
++                if i in _blobs:
++                    z.writestr(f"slot{i}.jpg", _blobs[i])
++                else:
+                     missing.append(i)
+             if missing:
+                 z.writestr("MISSING.txt",
+@@ -3609,17 +3659,45 @@ def _self_update_locked(check_id=None):
+         return
+     _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
+     _backups = {}
++    _bak_dir = os.path.join(ROOT, ".upd-backup")
+     try:
++        # .35: backups on disk too (crash mid-replace leaves a
++        # recoverable set, not just in-memory), then smoke-verify
++        # the replaced set on disk before declaring done.
++        os.makedirs(_bak_dir, exist_ok=True)
+         for name in _order:
+             cur = os.path.join(ROOT, name)
+             if os.path.exists(cur):
+                 with open(cur, "rb") as f:
+                     _backups[name] = f.read()
++                with open(os.path.join(_bak_dir, name), "wb") as f:
++                    f.write(_backups[name])
+         for name in _order:
+             tmp = os.path.join(ROOT, name + ".upd")
+             with open(tmp, "wb") as f:
+                 f.write(staged[name])
+             os.replace(tmp, os.path.join(ROOT, name))
++        import hashlib as _hl2
++        for name in _order:
++            with open(os.path.join(ROOT, name), "rb") as f:
++                _disk = f.read()
++            if _hl2.sha256(_disk).digest() != \
++                    _hl2.sha256(staged[name]).digest():
++                raise IOError(f"update smoke: {name} hash mismatch")
++            if name.endswith(".py"):
++                compile(_disk.decode("utf-8"), name, "exec")
++        if open(os.path.join(ROOT, "VERSION"),
++                encoding="utf-8").read().strip() != remote:
++            raise IOError("update smoke: VERSION mismatch")
++        for name in _order:
++            try:
++                os.remove(os.path.join(_bak_dir, name))
++            except OSError:
++                pass
++        try:
++            os.rmdir(_bak_dir)
++        except OSError:
++            pass
+     except Exception as e:
+         for name, data in _backups.items():
+             try:
+@@ -3779,15 +3857,25 @@ class Handler(BaseHTTPRequestHandler):
+         # .34: slot threads mutate meta concurrently; a bare
+         # dumps can hit "dictionary changed size" -> retry on a
+         # deepcopy snapshot instead of 500ing the poll.
++        body = None
+         for _try in range(5):
+             try:
+                 body = json.dumps(obj, ensure_ascii=False,
+                                   default=str).encode()
+                 break
+             except RuntimeError:
+-                if _try == 4:
+-                    raise
+-                obj = copy.deepcopy(obj)
++                # deepcopy itself can hit the same concurrent
++                # mutation (Pickle seq1837): keep it inside the
++                # retry, never let it 500 the poll.
++                try:
++                    obj = copy.deepcopy(obj)
++                except RuntimeError:
++                    continue
++        if body is None:
++            body = json.dumps(
++                {"error": "state busy, retry"},
++                ensure_ascii=False).encode()
++            code = 503
+         self.send_response(code)
+         self.send_header("Content-Type", "application/json; charset=utf-8")
+         self.send_header("Cache-Control", "no-store")
+diff --git a/manifest.json b/manifest.json
+index 3d9e716..fe417e0 100644
+--- a/manifest.json
++++ b/manifest.json
+@@ -1,17 +1,17 @@
+ {
+  "files": {
+-  "README.md": "4d6321405cda047c6c87f8cba31cd8e4cb5e9d61b8d89b0684f34d94161b529c",
+-  "VERSION": "c09e080911dc0a87a0cf0b4157cb26f079f977dc07af3b03e7b9fbc39c49b5b1",
+-  "app.py": "6e1e6356ef4f011b8a6787288c95df4739801458981fb4611a0826f61489d705",
++  "README.md": "613807c5c310a78cdffdc3d7b23c4bd480c4364d4297445a1ca7b853295140bc",
++  "VERSION": "0c1b5d23b4a6b209cb9a028093e60fa7ad4f9d3b1c9b1cdf4cd338afa1ccb222",
++  "app.py": "796a614e3c0d2cda16b44093409a03224bf6ce35f14e15144adb4b069221cdd8",
+   "error_rules.py": "f5a144561bed2d2d1898e69a36a6eceb85a7336426841758a5e390d8c9fd2981",
+   "fusion_v3.py": "23c95d8c55f183d135072a197c8d80e3a040d1302df36e01e7c1b1841ea0bec7",
+   "hedge.py": "2a0cf10de1e8e31de5fbb6c5ce635234d8854d3fe9d16eb3fbdef89336e6cc32",
+   "lockback.py": "43a4ebb24cc0bcc2268ae3827bcd1345d053af2d98a905a0bbb366da4064f112",
+-  "pipeline.py": "47e5d6e15f3c1bd72d65e76282f7b9196328a05e2e0c0ba65dba8c32b5542988",
++  "pipeline.py": "fd5c41943ae0bff48e01feebdab5712a986d53b837c0d227e4bc9e4437f56b76",
+   "providers.py": "32fb66641796bbfa394a8fd07be0c1fe22f9f987ac723a06a4aa47ebd36c5ae9",
+   "scene_check.py": "949feff206bc7ece5e647f847ea7ca7410f65fb784bc01ef028245323d0dff75",
+   "shots_v4.py": "4f6ac937b410ba98b5a9a66cc4a1d1a42c5bd714ea285b0bd1781835096665a8"
+  },
+- "sig": "853e32722c6b63a7b43c4b5e73a3874c54c7fe0f19263dc1594da25e84aa64b6e857921bd59aaef2b1e2b044062222e368c6fba940bec718f2e6de5ae9305007",
+- "version": "2026.12.26.34"
++ "sig": "b3ab51ffb15762c1f79f1f42041a44ca0b9b2ce1ed98be760b0a916d66a27e9c62ea8ec3e44bd3d8fc24ea95ac1e470891059061a56435ce991a0a7f9788cf06",
++ "version": "2026.12.26.35"
+ }
+diff --git a/pipeline.py b/pipeline.py
+index 3e83630..bcee96b 100644
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -811,7 +811,11 @@ class Job:
+     def prepare(self, raw_bytes):
+         img = Image.open(io.BytesIO(raw_bytes))
+         img = ImageOps.exif_transpose(img).convert("RGB")
+-        img.save(os.path.join(self.dir, "orig.png"), compress_level=1)
++        img.save(os.path.join(self.dir, "orig.jpg"), quality=88)
++        try:  # .35: pre-.34 orig.png duplicate residue
++            os.remove(os.path.join(self.dir, "orig.png"))
++        except OSError:
++            pass
+         self.meta["orig_size"] = list(img.size)
+         t = time.time()
+         self.clean_base, how = self._remove_people(img)
