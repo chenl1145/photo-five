@@ -54,7 +54,7 @@ def _dot_env():
     env = {}
     envp = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     try:
-        for line in open(envp):
+        for line in open(envp, encoding="utf-8"):
             line = line.strip()
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
@@ -80,7 +80,12 @@ def agnes_bases(env=None):
     bases = ["https://apihub.agnes-ai.com/v1",
              "https://apihub.agnes-ai.cn/v1"]
     if relay and relay.strip().lower() != "none":
-        bases.append(relay.strip().rstrip("/"))
+        _r = relay.strip().rstrip("/")
+        _u = urlparse(_r)
+        if (_u.scheme == "https" and _u.hostname
+                and not _u.username and not _u.query
+                and not _u.fragment):
+            bases.append(_r)
     return bases
 
 
@@ -136,6 +141,20 @@ class _TunnelResponse:
         return False
 
 
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Only same-host https redirects; strip Authorization."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlparse(req.full_url), urlparse(newurl)
+        if new.scheme != "https" or new.hostname != old.hostname:
+            raise ProviderError(
+                f"redirect refused: {old.hostname} -> {newurl[:80]}")
+        new_req = super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.remove_header("Authorization")
+        return new_req
+
+
 def _urlopen(req, timeout):
     """urlopen with the explicit proxy above (CF and other urllib
     callers). No proxy -> plain urlopen (system default).
@@ -143,14 +162,17 @@ def _urlopen(req, timeout):
     handing it a socks5:// proxy silently breaks CF/DETR for
     users whose proxy is socks5. Route socks5/socks5h through
     the raw tunnel (_proxy_tunnel + TLS + http.client) instead."""
-    host = urlparse(req.full_url).hostname
+    _u = urlparse(req.full_url)
+    if _u.scheme not in ("http", "https") or not _u.hostname:
+        raise ProviderError(f"refused non-http(s) URL: {_u.scheme}")
+    host = _u.hostname
     proxy = resolve_proxy(host)
     if not proxy:
         # Cue seq1760: plain urlopen implicitly uses system/
         # env proxies, so PHOTO_FIVE_PROXY=none did NOT force
         # direct on this path. Empty ProxyHandler = direct.
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}))
+            urllib.request.ProxyHandler({}), _SafeRedirect())
         return opener.open(req, timeout=timeout)
     scheme = urlparse(proxy).scheme.lower()
     if scheme in ("socks5", "socks5h"):
@@ -169,7 +191,12 @@ def _urlopen(req, timeout):
             conn.request(req.get_method(), path, body=req.data,
                          headers=headers)
             r = conn.getresponse()
-            body = r.read()
+            try:
+                body = r.read(40 * 1024 * 1024 + 1)
+            except TypeError:
+                body = r.read()
+            if len(body) > 40 * 1024 * 1024:
+                raise ProviderError("response too large")
             status, hdrs = r.status, r.headers
         finally:
             conn.close()
@@ -179,7 +206,8 @@ def _urlopen(req, timeout):
                 hdrs, io.BytesIO(body))
         return _TunnelResponse(status, hdrs, body)
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+        _SafeRedirect())
     return opener.open(req, timeout=timeout)
 
 
@@ -338,7 +366,10 @@ class ModelScopeProvider:
                 urls = r2.get("output_images") or []
                 if not urls:
                     raise ProviderError("ModelScope SUCCEED but no image")
-                with urllib.request.urlopen(urls[0], timeout=60) as rr:
+                if not str(urls[0]).startswith("https://"):
+                    raise ProviderError("result URL not https")
+                with _urlopen(urllib.request.Request(urls[0]),
+                              timeout=60) as rr:
                     data = rr.read(32 * 1024 * 1024)
                 return Image.open(io.BytesIO(data)).convert("RGB")
             if status == "FAILED":
@@ -428,7 +459,7 @@ class CloudflareProvider:
             envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 ".env")
             try:
-                for line in open(envp):
+                for line in open(envp, encoding="utf-8"):
                     line = line.strip()
                     if line.startswith("CF_ACCOUNT_ID=") and not self.account:
                         self.account = line.split("=", 1)[1].strip().strip('"\'')
@@ -633,9 +664,9 @@ class SiliconFlowProvider:
             "https://api.siliconflow.cn/v1/images/generations", data=body,
             method="POST",
             headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + key})
+                     "Authorization": "Bearer " + self.key})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with _urlopen(req, timeout=self.timeout) as r:
                 resp = json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             raise ProviderError(f"SiliconFlow HTTP {e.code}: "
@@ -645,8 +676,11 @@ class SiliconFlowProvider:
         url = (resp.get("images") or [{}])[0].get("url")
         if not url:
             raise ProviderError(f"SiliconFlow no image: {str(resp)[:300]}")
-        with urllib.request.urlopen(url, timeout=60) as rr:
-            return Image.open(io.BytesIO(rr.read())).convert("RGB")
+        if not url.startswith("https://"):
+            raise ProviderError("result URL not https")
+        with _urlopen(urllib.request.Request(url), timeout=60) as rr:
+            return Image.open(io.BytesIO(
+                rr.read(32 * 1024 * 1024))).convert("RGB")
 
 
 class AIHordeProvider:
@@ -847,7 +881,7 @@ class AgnesProvider:
         envp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             ".env")
         try:
-            for line in open(envp):
+            for line in open(envp, encoding="utf-8"):
                 line = line.strip()
                 if "=" in line and not line.startswith("#"):
                     k, v = line.split("=", 1)
@@ -1056,7 +1090,12 @@ class AgnesProvider:
                     "Content-Type": "application/json",
                     "Authorization": "Bearer " + key})
                 r = conn.getresponse()
-                raw_resp = r.read()
+                try:
+                    raw_resp = r.read(40 * 1024 * 1024 + 1)
+                except TypeError:
+                    raw_resp = r.read()
+                if len(raw_resp) > 40 * 1024 * 1024:
+                    raise ProviderError("Agnes response too large")
                 status = r.status
                 if getattr(r, "will_close", True):
                     conn.close()
@@ -1102,6 +1141,8 @@ class AgnesProvider:
         if item.get("b64_json"):
             raw = base64.b64decode(item["b64_json"])
         elif item.get("url"):
+            if not str(item["url"]).startswith("https://"):
+                raise ProviderError("result URL not https")
             with _urlopen(urllib.request.Request(item["url"]),
                           timeout=30) as rr:
                 raw = rr.read(32 * 1024 * 1024)
