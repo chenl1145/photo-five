@@ -37,7 +37,7 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 .st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
 .card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
 </style>
-<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span></h2>
+<h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span> <button id=updCheck>立即检测更新</button></h2>
 <p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
 <p>模式：
 <label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
@@ -77,6 +77,7 @@ async function chkUpd(){try{const r=await fetch('/api/update');const d=await r.j
  if(d.proxy)document.getElementById('proxyInfo').textContent='网络代理: '+d.proxy+'（PHOTO_FIVE_PROXY 可覆盖，none=直连）';
  if(d.state==='done'&&!window._updAlerted){window._updAlerted=d.msg;alert(d.msg);}}catch(e){}}
 chkUpd();setInterval(chkUpd,5000);
+document.getElementById('updCheck').onclick=async()=>{document.getElementById('upd').textContent='更新检查中…';await fetch('/api/update-check',{method:'POST'});chkUpd();};
 async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
  // Immediate visible reaction + drop the old round at once, so a
  // second base image never looks ignored and stale polls cannot
@@ -1609,11 +1610,22 @@ class FusionJob:
         return buf.getvalue()
 
 
-# --- self-update: multi-source (raw.githubusercontent is often
-# unreachable/slow from CN and the old launcher silently skipped on
-# its 3s timeout, leaving users stuck on old versions). Mirrors first,
-# raw last; status is shown on the page, never silent. ---
+# --- self-update (.20, 2026-12-26 user: "也不自动检测更新了").
+# Root causes found: (1) check ran ONCE at startup -- a long-lived
+# exe never rechecked; (2) only raw had the newest version while
+# every CDN mirror lagged (.9-.12 vs .19), so when raw was
+# unreachable from the user's network the mirrors answered an OLD
+# version and the page said "已是最新版" -- detection looked dead;
+# (3) update fetch ignored PHOTO_FIVE_PROXY/.env proxy entirely.
+# Fixes: relay + public-proxy sources added, parallel query with
+# per-source detail shown (never silent), recheck every 10 min +
+# manual button, fetch via providers._urlopen (proxy/socks aware),
+# and a signed manifest (Ed25519, pubkey embedded) so code from a
+# public proxy / mirror cannot be poisoned: version + per-file
+# sha256 must match the signature or the set is rejected whole.
 UPDATE_BASES = [
+    "https://agnes-relay.1006116687.workers.dev/update/",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/chenl1145/photo-five/main/",
     "https://cdn.jsdelivr.net/gh/chenl1145/photo-five@main/",
     "https://fastly.jsdelivr.net/gh/chenl1145/photo-five@main/",
     "https://gcore.jsdelivr.net/gh/chenl1145/photo-five@main/",
@@ -1623,7 +1635,91 @@ UPDATE_BASES = [
 UPDATE_FILES = ["app.py", "providers.py", "pipeline.py", "fusion_v3.py",
                 "shots_v4.py", "error_rules.py", "hedge.py",
                 "lockback.py", "scene_check.py", "README.md", "VERSION"]
-UPDATE_STATUS = {"state": "idle", "msg": "更新检查中…"}
+UPDATE_STATUS = {"state": "idle", "msg": "更新检查中…", "sources": []}
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_PUBKEY = bytes.fromhex(
+    "14bb4422bd867c14bceda0b9cdfec89e8a6684ee73b052a46f928352aa6bb930")
+
+# --- Ed25519 verify (RFC 8032, pure python, stdlib only) ---
+_ED_Q = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = -121665 * pow(121666, _ED_Q - 2, _ED_Q) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = x * _ED_I % _ED_Q
+    if x % 2 != 0:
+        x = _ED_Q - x
+    return x
+
+_ED_BY = 4 * pow(5, _ED_Q - 2, _ED_Q) % _ED_Q
+_ED_B = [_ed_xrecover(_ED_BY) % _ED_Q, _ED_BY]
+
+def _ed_add(P, Q):
+    x1, y1 = P
+    x2, y2 = Q
+    t = _ED_D * x1 * x2 * y1 * y2
+    return [(x1 * y2 + x2 * y1) * pow(1 + t, _ED_Q - 2, _ED_Q) % _ED_Q,
+            (y1 * y2 + x1 * x2) * pow(1 - t, _ED_Q - 2, _ED_Q) % _ED_Q]
+
+def _ed_mul(P, e):
+    Q = [0, 1]
+    while e:
+        if e & 1:
+            Q = _ed_add(Q, P)
+        P = _ed_add(P, P)
+        e >>= 1
+    return Q
+
+def _ed_decode_point(s):
+    y = int.from_bytes(s, "little") & (2 ** 255 - 1)
+    x = _ed_xrecover(y)
+    if (x & 1) != (s[31] >> 7):
+        x = _ED_Q - x
+    if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_Q != 0:
+        raise ValueError("point not on curve")
+    return [x, y]
+
+def _ed_verify(sig, msg, pk=_UPDATE_PUBKEY):
+    try:
+        if len(sig) != 64:
+            return False
+        import hashlib as _hl
+        R = _ed_decode_point(sig[:32])
+        A = _ed_decode_point(pk)
+        S = int.from_bytes(sig[32:], "little")
+        if S >= _ED_L:
+            return False
+        h = int.from_bytes(
+            _hl.sha512(sig[:32] + pk + msg).digest(), "little")
+        return _ed_mul(_ED_B, S) == _ed_add(R, _ed_mul(A, h))
+    except Exception:
+        return False
+
+def _manifest_ok(manifest_bytes, staged, remote):
+    """Signed manifest gate: signature over canonical
+    {version, files} JSON, version must equal the advertised
+    remote, every file sha256 must match. Any mismatch rejects
+    the whole set (public-proxy poisoning / mixed versions)."""
+    try:
+        import hashlib as _hl
+        m = json.loads(manifest_bytes.decode("utf-8"))
+        payload = json.dumps(
+            {"version": m["version"], "files": m["files"]},
+            sort_keys=True, separators=(",", ":")).encode()
+        if not _ed_verify(bytes.fromhex(m["sig"]), payload):
+            return False
+        if m["version"] != remote:
+            return False
+        if set(m["files"]) != set(UPDATE_FILES):
+            return False
+        return all(_hl.sha256(staged[n]).hexdigest() == m["files"][n]
+                   for n in UPDATE_FILES)
+    except Exception:
+        return False
 
 def _ver_tuple(v):
     out = []
@@ -1634,49 +1730,74 @@ def _ver_tuple(v):
 
 def _fetch(url, timeout=8):
     import urllib.request
+    from providers import _urlopen as _proxy_urlopen
     req = urllib.request.Request(url, headers={"User-Agent": "photo-five"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _proxy_urlopen(req, timeout=timeout) as r:
         return r.read()
 
+def _source_label(base):
+    return urlparse(base).hostname or base
+
 def _self_update():
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return
+    try:
+        _self_update_locked()
+    finally:
+        _UPDATE_LOCK.release()
+
+def _self_update_locked():
     try:
         local = open(os.path.join(ROOT, "VERSION")).read().strip()
     except Exception:
         local = "0"
-    # Query every source and take the newest: CDN mirrors cache the
-    # branch and can lag behind raw, first-hit would miss updates.
-    remote, base_used = None, None
-    for base in UPDATE_BASES:
+    UPDATE_STATUS.update(state="checking",
+                         msg="更新检查中…（当前 " + local + "）")
+    # Query every source in parallel and take the newest: mirrors
+    # lag, first-hit would miss updates; sequential 7x8s also made
+    # a dead network look like "no detection at all".
+    results = {}
+    def _probe(base):
         try:
             v = _fetch(base + "VERSION?t=" + str(int(time.time())),
                        timeout=8).decode().strip()
-            if v and (remote is None or
-                      _ver_tuple(v) > _ver_tuple(remote)):
+            results[base] = v if v else None
+        except Exception as e:
+            results[base] = e
+    ths = [threading.Thread(target=_probe, args=(b,), daemon=True)
+           for b in UPDATE_BASES]
+    [th.start() for th in ths]
+    [th.join(timeout=10) for th in ths]
+    detail = []
+    remote, base_used = None, None
+    for base in UPDATE_BASES:
+        v = results.get(base)
+        if isinstance(v, str) and v:
+            detail.append(_source_label(base) + "=" + v)
+            if remote is None or _ver_tuple(v) > _ver_tuple(remote):
                 remote, base_used = v, base
-        except Exception:
-            continue
+        else:
+            detail.append(_source_label(base) + "=不通")
+    UPDATE_STATUS["sources"] = detail
     if not remote:
         UPDATE_STATUS.update(state="fail",
-            msg="更新检查失败：所有更新源都连不上（当前 " + local + "）")
+            msg="更新检查失败：所有更新源都连不上（当前 " + local
+                + "；" + "，".join(detail) + "）")
         return
     if _ver_tuple(remote) <= _ver_tuple(local):
-        UPDATE_STATUS.update(state="ok", msg="已是最新版 " + local)
+        UPDATE_STATUS.update(state="ok",
+            msg="已是最新版 " + local + "（源上最高 " + remote + "）")
         return
     UPDATE_STATUS.update(state="downloading",
         msg="发现新版 " + remote + "，下载中…")
-    # Anti-mixed-version (2026-12-26): all 11 files come from ONE
-    # source. The old per-file fallback could assemble a set
-    # spanning two versions when CDNs lagged at different rates.
-    # A source that cannot serve the whole set is abandoned as a
-    # whole; the next source restarts the set from scratch.
-    # Consistency gate before anything is replaced: staged
-    # VERSION must equal the advertised remote version and every
-    # .py must compile.
+    # Whole set from ONE source + signed manifest gate before
+    # anything is replaced. A source that cannot serve the full
+    # verified set is abandoned as a whole.
     ordered = [base_used] + [b for b in UPDATE_BASES if b != base_used]
     staged = None
     for base in ordered:
         cand = {}
-        for name in UPDATE_FILES:
+        for name in UPDATE_FILES + ["manifest.json"]:
             try:
                 data = _fetch(base + name + "?t=" + str(int(time.time())),
                               timeout=20)
@@ -1689,7 +1810,9 @@ def _self_update():
         if cand is None:
             continue
         if cand["VERSION"].decode("utf-8", "replace").strip() != remote:
-            continue  # this source's set is not the advertised version
+            continue
+        if not _manifest_ok(cand.pop("manifest.json"), cand, remote):
+            continue  # unsigned / hash mismatch: reject whole set
         try:
             for name, data in cand.items():
                 if name.endswith(".py"):
@@ -1700,14 +1823,9 @@ def _self_update():
         break
     if not staged:
         UPDATE_STATUS.update(state="fail",
-            msg="新版 " + remote + " 下载失败（无单一更新源能整套"
-                "下齐 11 文件），仍用 " + local)
+            msg="新版 " + remote + " 下载/校验失败（无单一更新源能整套"
+                "下齐并通过签名校验），仍用 " + local)
         return
-    # Cue seq1760: per-file replace is not atomic as a SET.
-    # Mitigation: back up every current file first, replace
-    # VERSION strictly LAST (a crash mid-set leaves the old
-    # VERSION, so next start re-downloads and repairs the
-    # whole set), and roll back from backups on any error.
     _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
     _backups = {}
     try:
@@ -1737,6 +1855,17 @@ def _self_update():
     UPDATE_STATUS.update(state="done",
         msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
             "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
+
+def _update_loop():
+    # Startup check + every 10 min: a long-lived exe must still
+    # notice new versions (the .19 complaint).
+    while True:
+        try:
+            _self_update()
+        except Exception:
+            pass
+        time.sleep(600)
+
 
 # --- local-service request guard (Pickle seq1774 #1, .18) ---
 # The service binds 127.0.0.1, but any web page the user opens
@@ -1967,6 +2096,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "forbidden"}, 403)
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
+        if path == "/api/update-check":
+            threading.Thread(target=_self_update, daemon=True).start()
+            return self._json({"ok": True, "msg": "更新检查中…"})
         if path == "/api/proxy":
             # application/json only: a cross-site text/plain
             # form post (no preflight) is rejected even before
@@ -2109,7 +2241,7 @@ if __name__ == "__main__":
     threading.Thread(
         target=lambda: _human_seg_fraction(
             _Image.new("RGB", (64, 64))), daemon=True).start()
-    threading.Thread(target=_self_update, daemon=True).start()
+    threading.Thread(target=_update_loop, daemon=True).start()
     os.makedirs(JOBS_DIR, exist_ok=True)
     port = int(os.environ.get("PHOTO_FIVE_PORT", "8765"))
     print(f"photo-five on http://127.0.0.1:{port} "
