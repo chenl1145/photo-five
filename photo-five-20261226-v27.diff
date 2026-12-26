@@ -1,0 +1,270 @@
+--- a/app.py
++++ b/app.py
+@@ -138,7 +138,7 @@
+    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
+  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
+ function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementById('planInfo');
+- if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
++ if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+(z.floor&&z.floor!==1?'·'+z.floor+'楼':'')+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
+  else if(_p.status==='fallback')_pi.textContent='场景判断未成（'+(_p.note||'超时')+'），已退回规定五变体';
+  else if(_p.status==='off')_pi.textContent='场景判断已关，规定五变体';
+  else _pi.textContent='场景判断中…';const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
+@@ -609,7 +609,20 @@
+     "naming that existing surface,\"position\": frame zone like "
+     "left-mid/center-far/right-mid,\"actions\": subset of "
+     "[stand,sit,lean,walk],\"capacity\":1-4,\"scale\": person "
+-    "height as percent of frame height like 15-25%}. Prefer "
++    "height as percent of frame height like 15-25%,\"floor\": "
++    "which storey that surface belongs to (1=ground floor, "
++    "2=second floor/mezzanine, 0=basement),\"anchors\": English "
++    "scale anchors near that zone, e.g. 'door about 1.25x person "
++    "height, railing waist-high, chair seat knee-high'}. "
++    "MULTI-LEVEL scenes (atrium, mall, stairwell, split-level): "
++    "identify each floor plate and its elevation FIRST. A person "
++    "on floor 1 is sized against floor-1 doors/railings/furniture "
++    "ONLY -- never as tall as floor-2 decorations, hanging signs "
++    "or upper railings, head well below the floor-2 slab edge; a "
++    "person on floor 2 stands on the floor-2 plate behind its "
++    "railing, feet at that elevation, not floating between "
++    "floors. Perspective: farther = smaller, nearer = larger, "
++    "consistent with the zone depth. Prefer "
+     "affordances of existing elements over open ground: sit on the "
+     "existing bench/sofa/bar stool, stand inside the existing "
+     "elevator cabin (only if doors open and interior visible) or "
+@@ -663,7 +676,20 @@
+     "varies. People East Asian, everyday Chinese clothing, back/"
+     "side profile, no clear front face. Add/remove ONLY what "
+     "fits; never invent structures, signs, windows or furniture; "
+-    "sign text and main subject untouched."
++    "sign text and main subject untouched. "
++    "(6) PHYSICAL COMMON SENSE, every slot: person height vs "
++    "anchors (door ~1.25x person, railing/counter waist-to-chest, "
++    "table hip-high, chair seat knee-high; sitting: feet flat on "
++    "floor, eye level below standing, thighs horizontal); head "
++    "never above own storey ceiling/slab; shadow direction and "
++    "softness match the stated light, contact shadow under feet/"
++    "seat; occlusion correct (person behind foreground objects "
++    "is partly hidden, never pasted over them); reflections only "
++    "on water/glass/polished floor, vertically aligned under the "
++    "subject; indoor/outdoor color temperature consistent (warm "
++    "lamps vs cool daylight through windows); clothing matches "
++    "season and setting; people count/density plausible for the "
++    "space (no crowd in a tiny room, no lone giant in a plaza)."
+ )
+ 
+ # Outdoor-weather words that must never reach an indoor slot
+@@ -683,7 +709,9 @@
+     r"railing|steps?)\b[^,.;]*")
+ 
+ _NEG_RE = re.compile(r"(?i)\b(no|not|never|without|avoid)\b")
+-_DIST_RE = re.compile(r"(?i)\b(?:far|away)\s+from\b")
++_DIST_RE = re.compile(
++    r"(?i)\b(?:far|away)\s+from\b"
++    r"|\b(?:behind|beside|near|next\s+to)\s+(?:the\s+|a\s+)?$")
+ 
+ 
+ def _negated_before(s, pos):
+@@ -903,8 +931,15 @@
+         zid = str(z.get("id") or f"z{len(zones) + 1}")[:12]
+         if zid in zones:
+             zid = f"z{len(zones) + 1}"
++        try:
++            floor = max(-2, min(int(z.get("floor", 1)), 20))
++        except Exception:
++            floor = 1
+         zones[zid] = {
+             "id": zid, "element": element, "surface_type": stype,
++            "floor": floor,
++            "anchors": " ".join(str(z.get("anchors") or "")
++                                .split())[:120],
+             "surface": " ".join(str(z.get("surface") or element)
+                                 .split())[:90],
+             "position": " ".join(str(z.get("position") or "mid")
+@@ -990,9 +1025,15 @@
+                     "lean": "leans by", "walk": "walks on"}[action]
+             lock = (
+                 f" Placement lock: the person {verb} "
+-                f"{zone['surface']} ({zone['position']}, "
+-                f"{zone['scale']} of frame height), fully "
+-                "supported with contact shadow")
++                f"{zone['surface']} on floor {zone.get('floor', 1)} "
++                f"({zone['position']}, {zone['scale']} of frame "
++                "height"
++                + (f"; scale anchors: {zone['anchors']}"
++                   if zone.get("anchors") else "")
++                + "), head well below that storey's ceiling/"
++                "slab, never as tall as upper-floor decorations, "
++                "fully supported with contact shadow matching "
++                "the light direction, correct occlusion")
+             if forbid_surfaces:
+                 lock += ("; never on " + " or ".join(forbid_surfaces))
+             lock += ("; never invent stairs/bridge/platform/"
+@@ -1001,7 +1042,9 @@
+                 "person": True, "count": count, "zone": zone["id"],
+                 "action": action, "surface": zone["surface"],
+                 "position": zone["position"],
+-                "scale": zone["scale"]})
++                "scale": zone["scale"],
++                "floor": zone.get("floor", 1),
++                "anchors": zone.get("anchors", "")})
+         else:
+             lock = " Placement lock: NO people in this shot"
+             if forbid_surfaces:
+@@ -1101,7 +1144,7 @@
+ REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
+ _REVIEW_SEM = threading.BoundedSemaphore(3)
+ _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
+-                  "new_structure")
++                  "new_structure", "floor")
+ _REVIEW_FIX = {
+     "visual_support": "REDRAW FIX: place the subject only on an "
+     "existing solid surface from the reference (existing floor, "
+@@ -1116,6 +1159,11 @@
+     "visual_indoor_sky": "REDRAW FIX: indoor scene, remove any "
+     "sky/weather/outdoor scenery; vary only window daylight and "
+     "lamp warmth through existing windows.",
++    "visual_floor": "REDRAW FIX: correct storey and scale -- "
++    "person feet on their own floor plate, height sized against "
++    "that floor's doors/railings/furniture (door ~1.25x person), "
++    "head below that storey's slab, never as tall as upper-floor "
++    "decorations, not floating between floors.",
+     "visual_new_structure": "REDRAW FIX: do NOT invent stairs, "
+     "bridge, platform, door, window, road or railing; use only "
+     "structures and surfaces already in the reference (existing "
+@@ -1141,7 +1189,13 @@
+     "stones visible in image 1. A reflection is not support. "
+     "3. scale: FAIL if a person/item is clearly giant or tiny "
+     "versus doors, benches, railings, or extreme foreground "
+-    "breaking perspective. "
++    "breaking perspective; also FAIL for furniture-proportion "
++    "errors (sitting person floating above seat, feet not on "
++    "floor, table/chair at wrong body height), shadow direction "
++    "contradicting the light, missing contact shadow, wrong "
++    "occlusion (pasted over foreground), reflection not aligned "
++    "under subject, indoor/outdoor color-temperature clash, "
++    "season-wrong clothing, or implausible people density. "
+     "4. indoor_sky: only if indoor (env=indoor, or clearly "
+     "indoor when unknown): FAIL if sky, sunset, rain, weather "
+     "or outdoor scenery was added, or a new window/opening "
+@@ -1155,14 +1209,20 @@
+     "small movable items, light/weather (outdoor), removal of "
+     "original people/clutter. In multi mode, if another "
+     "viewpoint could plausibly reveal it, use uncertain. "
+-    "No person/item added: support/water/scale = na; still "
++    "6. floor: multi-level/atrium/stairwell scenes: FAIL if a "
++    "person is on the wrong storey elevation, floating between "
++    "floors, head above their storey slab/ceiling, taller than "
++    "the door beside them, or as tall as upper-floor decorations/"
++    "hanging signs while standing on a lower floor. Single-level "
++    "scene: na. "
++    "No person/item added: support/water/scale/floor = na; still "
+     "check 4 and 5. Only clear violations are fail; if unsure "
+     "use uncertain, do not guess. Reply ONLY one JSON object: "
+     '{{"env_seen":"indoor|outdoor|semi|unknown","people":0,'
+     '"checks":{{"support":{{"result":"pass|fail|na|uncertain",'
+     '"confidence":0.0,"evidence":"short Chinese"}},'
+     '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
+-    '"new_structure":{{...}}}}}}'
++    '"new_structure":{{...}},"floor":{{...}}}}}}'
+ )
+ 
+ 
+--- a/test_v27.py
++++ b/test_v27.py
+@@ -0,0 +1,96 @@
++#!/usr/bin/env python3
++""".27 floor/scale-anchor planning + floor review check.
++Run: .venv/bin/python test_v27.py ; exit 0 = all pass."""
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++os.environ["PHOTO_FIVE_PROVIDER"] = "mock"
++import app  # noqa: E402
++
++fails = []
++
++
++def check(cond, label):
++    print(("PASS " if cond else "FAIL ") + label)
++    if not cond:
++        fails.append(label)
++
++
++NO = {"person": False, "count": 0, "zone": None, "action": "none"}
++LIGHT5 = [
++    "Warm atrium light, one woman standing on the ground floor "
++    "marble beside the planter, side profile, shops behind.",
++    "Bright interior light, NO people in this shot, atrium "
++    "balconies and hanging decorations exactly as reference.",
++    "Soft window light, one man walking on the second floor "
++    "gallery behind the railing, side profile view.",
++    "Dim evening lamp light, NO people in this shot, clutter "
++    "removed, both floor plates exactly as in reference.",
++    "Even neutral light, NO people in this shot, nothing "
++    "added, atrium layout and decorations untouched.",
++]
++ZONES = [
++    {"id": "z1", "element": "一楼大理石地面", "surface_type": "floor",
++     "surface": "the existing ground-floor marble floor",
++     "position": "center-mid", "actions": ["stand", "walk"],
++     "capacity": 3, "scale": "20-28%", "floor": 1,
++     "anchors": "shop door about 1.25x person height, planter "
++                "knee-high"},
++    {"id": "z2", "element": "二楼回廊", "surface_type": "floor",
++     "surface": "the existing second-floor gallery floor",
++     "position": "right-far", "actions": ["walk", "lean"],
++     "capacity": 2, "scale": "10-15%", "floor": 2,
++     "anchors": "railing waist-high, hanging decor above head"},
++]
++raw = {"env": "indoor", "scene": "商场中庭", "light": "暖光",
++       "elements": ["一楼大理石地面", "二楼回廊", "二楼装饰品",
++                    "店铺门"],
++       "stand_zones": ZONES, "forbid_zones": [],
++       "add_ok": [], "remove_ok": [], "forbid": [],
++       "placements": [
++           {"person": True, "count": 1, "zone": "z1",
++            "action": "stand"},
++           dict(NO),
++           {"person": True, "count": 1, "zone": "z2",
++            "action": "walk"},
++           dict(NO), dict(NO)],
++       "slots": LIGHT5}
++p = app._validate_plan(raw)
++check(p is not None and p["stand_zones"][0]["floor"] == 1
++      and p["stand_zones"][1]["floor"] == 2,
++      "zone floors preserved")
++check("on floor 1" in p["slots"][0]
++      and "scale anchors: shop door" in p["slots"][0]
++      and "never as tall as upper-floor decorations"
++      in p["slots"][0], "floor1 lock carries anchors")
++check("on floor 2" in p["slots"][2]
++      and p["placements"][2]["floor"] == 2,
++      "floor2 placement + lock")
++# floor clamp + missing floor defaults 1 (old plans still valid)
++raw2 = dict(raw)
++raw2["stand_zones"] = [dict(ZONES[0], floor=99),
++                       {k: v for k, v in ZONES[1].items()
++                        if k != "floor"}]
++p = app._validate_plan(raw2)
++check(p["stand_zones"][0]["floor"] == 20
++      and p["stand_zones"][1]["floor"] == 1,
++      "floor clamped/defaulted")
++# planner prompt carries multi-level + physics rules
++for kw in ("MULTI-LEVEL", "floor-2 decorations",
++           "PHYSICAL COMMON SENSE", "color temperature",
++           "density"):
++    check(kw in app._PLAN_PROMPT, f"plan prompt: {kw}")
++# review gate floor check
++check("floor" in app._REVIEW_CHECKS
++      and "visual_floor" in app._REVIEW_FIX
++      and "upper-floor decorations" in app._REVIEW_PROMPT,
++      "review floor check wired")
++v = app._validate_review({"checks": {
++    k: {"result": "fail" if k == "floor" else "pass",
++        "confidence": 0.9, "evidence": "人比二楼装饰还高"}
++    for k in app._REVIEW_CHECKS}})
++check(v["hard_fails"] == ["visual_floor"],
++      "floor hard fail derived")
++print("FAILURES:", fails if fails else "none")
++sys.exit(1 if fails else 0)
