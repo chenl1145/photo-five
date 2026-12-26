@@ -1,0 +1,90 @@
+--- app.py.bak-20261226-pre-v28	2026-12-26 08:15:53.338249349 +0000
++++ app.py	2026-12-26 08:17:15.523478578 +0000
+@@ -138,7 +138,7 @@
+    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
+  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
+ function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementById('planInfo');
+- if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+(z.floor&&z.floor!==1?'·'+z.floor+'楼':'')+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
++ if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+(z.floor!==undefined&&z.floor!==1?'·'+(z.floor<=0?'B'+(1-z.floor):z.floor)+'楼':'')+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
+  else if(_p.status==='fallback')_pi.textContent='场景判断未成（'+(_p.note||'超时')+'），已退回规定五变体';
+  else if(_p.status==='off')_pi.textContent='场景判断已关，规定五变体';
+  else _pi.textContent='场景判断中…';const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
+@@ -714,15 +714,26 @@
+     r"|\b(?:behind|beside|near|next\s+to)\s+(?:the\s+|a\s+)?$")
+ 
+ 
+-def _negated_before(s, pos):
+-    """Negation/distance in the same clause before pos
+-    (Pickle seq1800): 'never standing on the water' and
+-    'far from the railing' are prohibitions/distance, not
+-    support use. Clause-scoped so an earlier clause's 'no'
+-    does not exempt a later affirmative violation."""
++def _negated_before(s, pos, dist=False):
++    """Negation in the same clause before pos (Pickle
++    seq1800): 'never standing on the water' is a
++    prohibition, not support use. Clause-scoped so an
++    earlier clause's 'no' does not exempt a later
++    affirmative violation; but/however/yet also reset
++    the scope ('no new bridge but add a ramp').
++    Distance phrases ('far from/behind the railing')
++    exempt only when dist=True, i.e. for mentions of
++    existing structure absent from zones; they must not
++    exempt invented structure or forbidden support
++    (Pickle seq1810: 'beside the new staircase')."""
+     start = max(s.rfind(c, 0, pos) for c in ",.;") + 1
++    for m in re.finditer(r"(?i)\b(?:but|however|yet)\b",
++                         s[start:pos]):
++        start += m.end()
+     seg = s[start:pos]
+-    return bool(_NEG_RE.search(seg) or _DIST_RE.search(seg))
++    if _NEG_RE.search(seg):
++        return True
++    return bool(dist and _DIST_RE.search(seg))
+ _BAN_SEQ_RE = re.compile(
+     r"(?i)\b(?:sky|sunset|sunrise|golden hour|blue hour|rain|"
+     r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
+@@ -932,7 +943,10 @@
+         if zid in zones:
+             zid = f"z{len(zones) + 1}"
+         try:
+-            floor = max(-2, min(int(z.get("floor", 1)), 20))
++            _fl = z.get("floor", 1)
++            if isinstance(_fl, bool):
++                raise ValueError("bool floor")
++            floor = max(-2, min(int(_fl), 20))
+         except Exception:
+             floor = 1
+         zones[zid] = {
+@@ -974,10 +988,9 @@
+             count = 1 if person else 0
+         # Invented structure: inventing verb + structure word,
+         # unless negated ("no new bridge" is an instruction).
+-        invented = False
+-        m = _INVENT_STRUCT_RE.search(s)
+-        if m and not _negated_before(s, m.start()):
+-            invented = True
++        invented = any(
++            not _negated_before(s, mm.start())
++            for mm in _INVENT_STRUCT_RE.finditer(s))
+         # Structure used as support but absent from zones
+         # (e.g. "walking down the stairs", no stairs zone).
+         # Match positions, not str.index (Pickle seq1800:
+@@ -988,7 +1001,8 @@
+                       "railing", "ramp", "balcony"):
+                 if w in zone_surfaces:
+                     continue
+-                if any(not _negated_before(s, mm.start())
++                if any(not _negated_before(s, mm.start(),
++                                           dist=True)
+                        for mm in re.finditer(
+                            r"(?i)\b" + w + r"\b", s)):
+                     invented = True
+@@ -1932,7 +1946,7 @@
+                         mode=self.mode, env=ctx["env"], hint=hint),
+                     PLAN_MODELS[0],
+                     prov.keys[i % len(prov.keys)], bases[0], left,
+-                    max_tokens=400, temperature=0, max_side=896)
++                    max_tokens=600, temperature=0, max_side=896)
+             finally:
+                 _REVIEW_SEM.release()
+             verdict = _review_parse_text(txt)
