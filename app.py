@@ -131,7 +131,7 @@ async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
   if(id!==jobId||seq!==pollSeq)return;
   if(!r.ok)throw new Error('HTTP '+r.status+' '+(j.error||''));
   render(j);
-  if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review'].includes(s.status))){clearInterval(timer);
+  if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review','cancelled'].includes(s.status))){clearInterval(timer);
    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
 function render(j){lastJob=j;const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
@@ -1730,12 +1730,18 @@ class FusionJob:
         self.cancel_event.set()
 
     def restore_prev(self, n):
+        # Check + replace inside the lock (Pickle seq1788 #2): a
+        # double-click / concurrent redraw must not race the exists
+        # check into a FileNotFoundError 500.
         slot = self.meta["slots"][n - 1]
         prev = os.path.join(self.dir, f"slot{n}.prev.jpg")
-        if slot["status"] != "failed" or not os.path.exists(prev):
-            return None
         with self._commit_lock:
-            os.replace(prev, os.path.join(self.dir, f"slot{n}.jpg"))
+            if slot["status"] != "failed" or not os.path.exists(prev):
+                return None
+            try:
+                os.replace(prev, os.path.join(self.dir, f"slot{n}.jpg"))
+            except FileNotFoundError:
+                return None
             slot["status"] = "needs_review"
             slot["stage"] = "待复核"
             slot["prev_available"] = False
@@ -2333,41 +2339,6 @@ class Handler(BaseHTTPRequestHandler):
                                    _resolve_proxy())})
         if path == "/api/connect-test":
             return self._connect_test()
-        if False:
-            # Same endpoint config as the race itself (Pickle
-            # seq1774 #3): AGNES_RELAY_BASE=none/custom honoured,
-            # and a probe that outlives the join deadline is
-            # reported as timeout, never silently dropped.
-            from providers import (_tls_connect, agnes_bases,
-                                   resolve_proxy)
-            targets = []
-            for base in agnes_bases():
-                u = urlparse(base)
-                if u.hostname:
-                    targets.append((u.hostname, u.port or 443))
-            results = [None] * len(targets)
-            def _probe(i, h, p):
-                t0 = time.monotonic()
-                try:
-                    sock = _tls_connect(h, p, 5, resolve_proxy(h))
-                    sock.close()
-                    results[i] = {"host": h, "ok": True,
-                                  "ms": int((time.monotonic()-t0)*1000)}
-                except Exception as e:
-                    results[i] = {"host": h, "ok": False,
-                                  "error": str(e)[:120]}
-            ths = [threading.Thread(target=_probe, args=(i, h, p),
-                                    daemon=True)
-                   for i, (h, p) in enumerate(targets)]
-            [th.start() for th in ths]
-            deadline = time.monotonic() + 6
-            for th in ths:
-                th.join(max(0.0, deadline - time.monotonic()))
-            for i, (h, p) in enumerate(targets):
-                if results[i] is None:
-                    results[i] = {"host": h, "ok": False,
-                                  "error": "timeout"}
-            return self._json({"results": results})
         if path == "/api/quota":
             import datetime
             qpath = os.path.join(JOBS_DIR, "quota.json")
