@@ -553,20 +553,29 @@ class AgnesProvider:
         n = len(self.keys)
         start = (slot or 0) % n
         last = None
+        # Bounded wait (2026-12-26 speed; Cue seq1728 correction):
+        # a hedge duplicate must not queue behind a hung call.
+        # ONE global deadline for the whole edit() call -- the
+        # earlier per-key timeouts summed to (n-1)*3+5s (11s at
+        # 3 keys, 17s at 5), so "total ~8s" was not true. Total
+        # semaphore wait across all keys is now <=8s; saturated
+        # pool raises retryable and the caller falls back to
+        # Cloudflare instead of waiting out a hang.
+        deadline = time.monotonic() + 8
         for off in range(n):
             key = self.keys[(start + off) % n]
             sem = self._sem(key)
-            # Hedge duplicates must not queue behind a hung call
-            # on a full key: if this key is saturated and others
-            # remain, try the next key immediately.
-            # Bounded wait (2026-12-26 speed): the last key used to
-            # block indefinitely behind a hung call (75s), so a
-            # hedge duplicate queued instead of truncating the
-            # tail. Cap total semaphore wait at ~8s; saturated
-            # pool raises retryable and the caller falls back to
-            # Cloudflare (seconds) instead of waiting out a hang.
-            if not sem.acquire(timeout=3 if off < n - 1 else 5):
-                if off < n - 1:
+            remaining = deadline - time.monotonic()
+            # Free key (incl. 429 rotation after deadline): take
+            # it at once; only waiting is bounded.
+            acquired = sem.acquire(blocking=False)
+            if not acquired and remaining > 0:
+                # Rotate quickly past a saturated key while other
+                # keys remain, but never past the global deadline.
+                wait = min(3.0, remaining) if off < n - 1 else remaining
+                acquired = sem.acquire(timeout=wait)
+            if not acquired:
+                if off < n - 1 and time.monotonic() < deadline:
                     continue
                 raise ProviderError(
                     "Agnes key pool saturated (all keys busy)",
@@ -587,22 +596,28 @@ class AgnesProvider:
         ratios = [(1, 1), (4, 3), (3, 4), (16, 9), (9, 16), (3, 2),
                   (2, 3), (21, 9)]
         ratio = min(ratios, key=lambda r: abs(w / h - r[0] / r[1]))
-        # Upload downscale (2026-12-26 speed): a 2400px base was
-        # sent as a ~1MB data URI on every call (clean + 5 slots
-        # + hedges), all on the user's uplink. Cap the upload at
-        # 1400px/q85 (~1/3 the bytes); the size tier still keys
-        # off the original base dims, so output resolution and
-        # composition are unchanged.
+        # 1K cap, speed first (owner decision 2026-12-26): output
+        # tier is always 1K (~1152 long edge) regardless of base
+        # size -- 1K ~13s vs 2K ~25s single, and 2K five-way
+        # concurrency stretched slots to 40-49s with disconnects
+        # (measured 2026-12-26). Clean step goes through this same
+        # edit path, so it is capped too. Cloudflare fallback is
+        # already <=1024 output / <512 input, aligned as-is.
+        # Upload downscale aligned to the 1K tier: cap at
+        # 1280px/q85 instead of sending a ~1MB 2400px data URI
+        # per call on the user's uplink. Honest caliber (Cue
+        # seq1728): this DOES reduce input detail fed to the
+        # model; what is unchanged is the output spec -- and
+        # that spec itself changed by owner decision to the 1K
+        # cap above. Do not claim "quality unchanged".
         up = base_img
-        if max(w, h) > 1400:
-            s = 1400 / max(w, h)
+        if max(w, h) > 1280:
+            s = 1280 / max(w, h)
             up = base_img.resize((max(16, int(w * s)),
                                   max(16, int(h * s))), Image.LANCZOS)
         body = json.dumps({
             "model": self.model, "prompt": prompt,
-            # 1K ~13s vs 2K ~25s measured 2026-12-26; small
-            # bases gain nothing from 2K output.
-            "size": ("1K" if max(w, h) <= 1400 else "2K"),
+            "size": "1K",
             "ratio": f"{ratio[0]}:{ratio[1]}",
             "extra_body": {"image": [_img_to_data_uri(up, quality=85)]},
         }).encode()
