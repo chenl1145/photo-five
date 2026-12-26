@@ -294,6 +294,19 @@ RACE_MAX_WAIT_S = 56.0
 CLEAN_HEDGE_AFTER_S = 10.0   # fast tier clean hedge
 
 
+def _race_agnes_n():
+    """Keys to fire at t0, capped by keys actually configured
+    (Pickle seq1776 #1): with 1 key configured, firing 3x at
+    the same key only burns quota and invites 429."""
+    try:
+        keys = getattr(_AG(), "keys", None)
+        if keys is None:
+            return RACE_AGNES_KEYS
+        return min(RACE_AGNES_KEYS, max(1, len(keys)))
+    except Exception:
+        return 1
+
+
 # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
 # Frontal-face detection alone misses back/side-view, small and
 # occluded people (the Shuanglongxiang base is exactly back-view).
@@ -761,23 +774,36 @@ class FusionJob:
                     f"this batch): {self._agnes_down_reason}",
                     retryable=True, kind="connect")
             _clean_slots = _AttemptSlots()
+            _diag_lock = threading.Lock()
+            _diag_won = [False]
             def _clean_call():
                 prov = _AG(timeout=55)
                 try:
-                    return prov.edit(self.base, prompt,
-                                     slot=_clean_slots.take())
+                    img = prov.edit(self.base, prompt,
+                                    slot=_clean_slots.take())
                 except Exception as e:
                     if getattr(e, "kind", None) == "connect":
                         self._agnes_down_reason = str(e)[:200]
                         self._agnes_down.set()
+                    # Failure diag only fills an empty slot; it
+                    # must never overwrite the winner's (Pickle
+                    # seq1776 #2: late failed/abandoned threads
+                    # clobbered clean_diag in finally).
+                    with _diag_lock:
+                        if not _diag_won[0] and getattr(
+                                prov, "last_diag", None):
+                            self.meta["clean_diag"] = prov.last_diag
                     raise
-                finally:
-                    if getattr(prov, "last_diag", None):
-                        self.meta["clean_diag"] = prov.last_diag
+                with _diag_lock:
+                    if not _diag_won[0]:
+                        _diag_won[0] = True
+                        if getattr(prov, "last_diag", None):
+                            self.meta["clean_diag"] = prov.last_diag
+                return img
             if self.speed_tier == "quality":
-                # .16: clean also 3 keys at t0, first wins.
+                # .16: clean also keys at t0, first wins.
                 img = _race_first(
-                    [_clean_call] * RACE_AGNES_KEYS,
+                    [_clean_call] * _race_agnes_n(),
                     max_wait=45.0).convert("RGB")
             else:
                 img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S,
@@ -951,6 +977,11 @@ class FusionJob:
                             break
                         cond.wait(left)
                     return bool(results) or alive[0] == 0
+            def _settled_failed():
+                # Snapshot under cond (Pickle seq1776 #3):
+                # daemon workers may still append after timeout.
+                with cond:
+                    return not results and bool(errors)
             _spawned = {"agnes": 0, "cloudflare": 0}
             _orig_spawn = _spawn
             def _spawn_counted(fn, kind):
@@ -960,13 +991,13 @@ class FusionJob:
                 t0 = time.monotonic()
                 _cf_avail = _CF().available()
                 if self.speed_tier == "quality":
-                    # Agnes 3 keys at t0; CF delayed hedge only.
-                    for _ in range(RACE_AGNES_KEYS):
+                    # Agnes keys at t0; CF delayed hedge only.
+                    for _ in range(_race_agnes_n()):
                         _spawn_counted(_agnes_call, "agnes")
                     if not _wait_until(t0 + RACE_CF_HEDGE_AFTER_S):
                         if _cf_avail:
                             _spawn_counted(_cf_call, "cloudflare")
-                    elif not results and errors and _cf_avail:
+                    elif _cf_avail and _settled_failed():
                         # all Agnes settled failed fast: CF now,
                         # do not wait out the hedge delay
                         _spawn_counted(_cf_call, "cloudflare")
@@ -1001,6 +1032,8 @@ class FusionJob:
                         raise errors[0]
                 raise TimeoutError(f"race slot exceeded {RACE_MAX_WAIT_S}s")
             finally:
+                with cond:
+                    _errors_snap = list(errors)
                 with _sink_lock:
                     ok_diags = [d for _t, ok, d in sorted(_sink) if ok]
                     _diag = (ok_diags[0] if ok_diags else
@@ -1010,7 +1043,7 @@ class FusionJob:
                         _diag["race_tier"] = self.speed_tier
                         _diag["race_spawned"] = dict(_spawned)
                         _diag["race_429"] = sum(
-                            1 for e in errors if _is_429(e))
+                            1 for e in _errors_snap if _is_429(e))
                     self._diag_tls.diag = _diag
         if name == "cloudflare":
             prov = _CF()
