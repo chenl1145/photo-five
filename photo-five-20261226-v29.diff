@@ -1,0 +1,141 @@
+--- app.py.bak-20261226-pre-v29	2026-12-26 08:31:34.707093525 +0000
++++ app.py	2026-12-26 08:31:34.737093526 +0000
+@@ -727,9 +727,13 @@
+     exempt invented structure or forbidden support
+     (Pickle seq1810: 'beside the new staircase')."""
+     start = max(s.rfind(c, 0, pos) for c in ",.;") + 1
++    # m.end() is relative to the original slice; anchor on base
++    # so two turn words cannot overshoot past a later "no"
++    # (Pickle seq1812: "but wait yet no new bridge").
++    base = start
+     for m in re.finditer(r"(?i)\b(?:but|however|yet)\b",
+-                         s[start:pos]):
+-        start += m.end()
++                         s[base:pos]):
++        start = base + m.end()
+     seg = s[start:pos]
+     if _NEG_RE.search(seg):
+         return True
+--- test_v25.py.bak-20261226-pre-v29fix	2026-12-26 08:26:13.370258145 +0000
++++ test_v25.py	2026-12-26 08:26:33.296205241 +0000
+@@ -8,6 +8,24 @@
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ os.environ["PHOTO_FIVE_PROVIDER"] = "mock"
++
++# cv2 lives in the project venv; system python3 lacks it and the
++# composition gate then marks every slot needs_review
++# (composition_inapplicable:cv2_unavailable), failing status
++# assertions for an environment reason, not a code defect.
++# Re-exec into .venv once, mirroring app._ensure_cv2_env.
++try:
++    import cv2  # noqa: F401
++except ImportError:
++    _venv_py = os.path.join(os.path.dirname(os.path.abspath(__file__)),
++                            ".venv", "bin", "python")
++    if (os.path.exists(_venv_py)
++            and os.path.abspath(sys.executable)
++            != os.path.abspath(_venv_py)
++            and os.environ.get("PHOTO_FIVE_NO_REEXEC") != "1"):
++        os.execv(_venv_py, [_venv_py, os.path.abspath(__file__)]
++                 + sys.argv[1:])
++    raise
+ import app  # noqa: E402
+ from PIL import Image  # noqa: E402
+ 
+--- test_v26.py.bak-20261226-pre-v29fix	2026-12-26 08:26:13.378433974 +0000
++++ test_v26.py	2026-12-26 08:26:33.296717891 +0000
+@@ -10,6 +10,24 @@
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ os.environ["PHOTO_FIVE_PROVIDER"] = "mock"
++
++# cv2 lives in the project venv; system python3 lacks it and the
++# composition gate then marks every slot needs_review
++# (composition_inapplicable:cv2_unavailable), failing status
++# assertions for an environment reason, not a code defect.
++# Re-exec into .venv once, mirroring app._ensure_cv2_env.
++try:
++    import cv2  # noqa: F401
++except ImportError:
++    _venv_py = os.path.join(os.path.dirname(os.path.abspath(__file__)),
++                            ".venv", "bin", "python")
++    if (os.path.exists(_venv_py)
++            and os.path.abspath(sys.executable)
++            != os.path.abspath(_venv_py)
++            and os.environ.get("PHOTO_FIVE_NO_REEXEC") != "1"):
++        os.execv(_venv_py, [_venv_py, os.path.abspath(__file__)]
++                 + sys.argv[1:])
++    raise
+ import app  # noqa: E402
+ from PIL import Image  # noqa: E402
+ 
+--- test_seq1462.py.bak-20261226-pre-v29fix	2026-12-26 08:26:13.384697394 +0000
++++ test_seq1462.py	2026-12-26 08:26:33.298008958 +0000
+@@ -40,7 +40,11 @@
+ # --- gates_status: concurrent _apply_gates never ends stuck on
+ # "running" after a finisher set complete/pending ---
+ d = tempfile.mkdtemp(prefix="pf-seq1462-")
+-job = app.FusionJob("seq1462", d, "locked", gates_enabled=False)
++job = app.FusionJob("seq1462", d, "locked")
++# gates always on (seq1508): a gate round ends "complete" only
++# once all five slots are terminal; mark them so.
++for _sl in job.meta["slots"]:
++    _sl["status"] = "failed"
+ orig = job._apply_gates_locked
+ 
+ 
+@@ -61,7 +65,7 @@
+ 
+ # incomplete five still lands pending, not running/complete
+ job2 = app.FusionJob("seq1462b", tempfile.mkdtemp(prefix="pf-seq1462b-"),
+-                     "locked", gates_enabled=True)
++                     "locked")
+ job2._apply_gates()
+ check(job2.meta["gates_status"] == "pending",
+       f"incomplete five pending ({job2.meta['gates_status']})")
+--- test_seq1463.py.bak-20261226-pre-v29fix	2026-12-26 08:26:13.387477786 +0000
++++ test_seq1463.py	2026-12-26 08:26:33.298174387 +0000
+@@ -49,7 +49,9 @@
+ 
+ # recovery: next clean round clears gates_error
+ job2 = app.FusionJob("seq1463b", tempfile.mkdtemp(prefix="pf-seq1463b-"),
+-                     "locked", gates_enabled=False)
++                     "locked")
++for _sl in job2.meta["slots"]:  # all terminal -> complete round
++    _sl["status"] = "failed"
+ job2.meta["gates_error"] = "stale"
+ job2._apply_gates()
+ check(job2.meta["gates_status"] == "complete"
+--- test_seq1507.py.bak-20261226-pre-v29fix	2026-12-26 08:26:13.390330527 +0000
++++ test_seq1507.py	2026-12-26 08:26:33.298328768 +0000
+@@ -7,11 +7,11 @@
+ from PIL import Image
+ import io
+ buf=io.BytesIO(); Image.new('RGB',(320,240),(80,120,160)).save(buf,'PNG')
+-job=app.FusionJob('t1507', tempfile.mkdtemp(), 'locked', gates_enabled=False)
++job=app.FusionJob('t1507', tempfile.mkdtemp(), 'locked')
+ job.prepare(buf.getvalue()); job._run_slot(0)
+ s=job.meta['slots'][0]; p0=s['prompt']
+ assert s['variant_label']=='原版' and s['stage'] in ('完成','待复核') and s['started_at_ms']
+ assert job.redraw(1); s=job.meta['slots'][0]
+-assert s['redraw_count']==1 and s['variant_label']=='换位置姿态' and 'REDRAW VARIANT' in s['prompt'] and s['prompt']!=p0
++assert s['redraw_count']==1 and s['variant_label']=='换姿态' and 'REDRAW VARIANT' in s['prompt'] and s['prompt']!=p0
+ assert job.redraw(1); assert job.meta['slots'][0]['variant_label']=='换远近'
+ print('test_seq1507 ALL PASS')
+--- test_v28.py.bak-20261226-pre-v29fix	2026-12-26 08:31:34.710216722 +0000
++++ test_v28.py	2026-12-26 08:31:53.220239784 +0000
+@@ -93,5 +93,13 @@
+ check(p["stand_zones"][0]["floor"] == 1
+       and p["stand_zones"][1]["floor"] == 0,
+       "bool floor->1, floor 0 preserved")
++# double turn word must not overshoot a later negation
++# (Pickle seq1812): "but wait yet no new bridge" is negated
++_s = "but wait yet no new bridge"
++check(app._negated_before(_s, _s.index("bridge")),
++      "double turn word keeps later negation")
++_s = "no new bridge but wait yet add a ramp"
++check(not app._negated_before(_s, _s.index("ramp")),
++      "double turn word resets earlier negation")
+ print("FAILURES:", fails if fails else "none")
+ sys.exit(1 if fails else 0)

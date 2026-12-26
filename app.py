@@ -727,9 +727,13 @@ def _negated_before(s, pos, dist=False):
     exempt invented structure or forbidden support
     (Pickle seq1810: 'beside the new staircase')."""
     start = max(s.rfind(c, 0, pos) for c in ",.;") + 1
+    # m.end() is relative to the original slice; anchor on base
+    # so two turn words cannot overshoot past a later "no"
+    # (Pickle seq1812: "but wait yet no new bridge").
+    base = start
     for m in re.finditer(r"(?i)\b(?:but|however|yet)\b",
-                         s[start:pos]):
-        start += m.end()
+                         s[base:pos]):
+        start = base + m.end()
     seg = s[start:pos]
     if _NEG_RE.search(seg):
         return True

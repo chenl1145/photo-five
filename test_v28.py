@@ -93,5 +93,13 @@ p = app._validate_plan(raw)
 check(p["stand_zones"][0]["floor"] == 1
       and p["stand_zones"][1]["floor"] == 0,
       "bool floor->1, floor 0 preserved")
+# double turn word must not overshoot a later negation
+# (Pickle seq1812): "but wait yet no new bridge" is negated
+_s = "but wait yet no new bridge"
+check(app._negated_before(_s, _s.index("bridge")),
+      "double turn word keeps later negation")
+_s = "no new bridge but wait yet add a ramp"
+check(not app._negated_before(_s, _s.index("ramp")),
+      "double turn word resets earlier negation")
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

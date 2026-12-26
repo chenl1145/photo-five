@@ -8,6 +8,24 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["PHOTO_FIVE_PROVIDER"] = "mock"
+
+# cv2 lives in the project venv; system python3 lacks it and the
+# composition gate then marks every slot needs_review
+# (composition_inapplicable:cv2_unavailable), failing status
+# assertions for an environment reason, not a code defect.
+# Re-exec into .venv once, mirroring app._ensure_cv2_env.
+try:
+    import cv2  # noqa: F401
+except ImportError:
+    _venv_py = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            ".venv", "bin", "python")
+    if (os.path.exists(_venv_py)
+            and os.path.abspath(sys.executable)
+            != os.path.abspath(_venv_py)
+            and os.environ.get("PHOTO_FIVE_NO_REEXEC") != "1"):
+        os.execv(_venv_py, [_venv_py, os.path.abspath(__file__)]
+                 + sys.argv[1:])
+    raise
 import app  # noqa: E402
 from PIL import Image  # noqa: E402
 
