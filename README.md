@@ -175,3 +175,27 @@ DETR 多人闸 + Haar 正脸闸（skipped 降级 needs_review 不标 done）
 4. Cloudflare 已实测（见上表）；neurons 实际扣费未查 dashboard。即梦免费体验需登录，未试（涉及登录停报）。
 5. 底图样本为 workspace 内生成图（`imagine_media/`），非真实拍摄原图；
    真实底图效果以主人上传为准。
+
+## 自动更新（Pickle seq1757 补记）
+
+启动时后台查 5 个更新源（jsdelivr/fastly/gcore/statically/raw）的
+`VERSION`，取最新；有新版则从**单一源**整套下载 11 文件
+（app/providers/pipeline/fusion_v3/shots_v4/error_rules/hedge/
+lockback/scene_check/README/VERSION），校验 staged VERSION 与
+公告版本一致且全部 .py 可编译后才逐个原子替换，防 CDN 缓存
+不同步拼出混版。页面顶部显示更新状态，失败不静默。下载完成
+**必须关掉 exe 再双击重启**才生效；更新不阻塞生成，刚重开就
+拖图跑的可能仍是旧版，看页面版本号确认。
+
+## 最快档（.15，2026-12-26 主人令「只要快」）
+
+Agnes 1K 主力（小档 512/768/0.5K 实测 HTTP 500 不可用）；
+槽内竞速：Cloudflare t0 先发、Agnes +6s 对冲、Agnes 跨
+key 重复 +16s，先到先用（CF 单张实测 4.3–5.1s、五并发
+整组 7.7s vs Agnes 单张 16.4s；质量弱于 Agnes：输入
+<512、过饱和偏软，烧 CF 约 91 张/日额度≈18 组/日，额度
+耗尽后 Agnes 对冲路径接管）；clean 与五槽投机并行（原人残留闸
+自动重抽、重抽用 clean 底图），DETR 确认有人时跳过 seg
+预检；上传 1024/q80、每 key 并发 3、连接池 keep-alive +
+启动预热、正脸闸各槽并行、首张/整组计时在出图时记录。
+底线不变：五张能出、构图闸、正脸闸常开。
