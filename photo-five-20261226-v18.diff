@@ -1,5 +1,5 @@
 --- app.py.bak-20261226-pre-csrf18	2026-12-26 05:18:12.749966727 +0000
-+++ app.py	2026-12-26 05:18:30.353952540 +0000
++++ app.py	2026-12-26 05:22:26.466950721 +0000
 @@ -50,7 +50,7 @@
  <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
  <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
@@ -9,7 +9,118 @@
  <input id=proxyInput size=34 placeholder="代理地址"> <button id=proxySave>保存代理</button> <button id=connTest>测连通</button> <span id=connResult></span></p>
  <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
  <script>
-@@ -1705,6 +1705,104 @@
+@@ -294,6 +294,19 @@
+ CLEAN_HEDGE_AFTER_S = 10.0   # fast tier clean hedge
+ 
+ 
++def _race_agnes_n():
++    """Keys to fire at t0, capped by keys actually configured
++    (Pickle seq1776 #1): with 1 key configured, firing 3x at
++    the same key only burns quota and invites 429."""
++    try:
++        keys = getattr(_AG(), "keys", None)
++        if keys is None:
++            return RACE_AGNES_KEYS
++        return min(RACE_AGNES_KEYS, max(1, len(keys)))
++    except Exception:
++        return 1
++
++
+ # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
+ # Frontal-face detection alone misses back/side-view, small and
+ # occluded people (the Shuanglongxiang base is exactly back-view).
+@@ -761,23 +774,36 @@
+                     f"this batch): {self._agnes_down_reason}",
+                     retryable=True, kind="connect")
+             _clean_slots = _AttemptSlots()
++            _diag_lock = threading.Lock()
++            _diag_won = [False]
+             def _clean_call():
+                 prov = _AG(timeout=55)
+                 try:
+-                    return prov.edit(self.base, prompt,
+-                                     slot=_clean_slots.take())
++                    img = prov.edit(self.base, prompt,
++                                    slot=_clean_slots.take())
+                 except Exception as e:
+                     if getattr(e, "kind", None) == "connect":
+                         self._agnes_down_reason = str(e)[:200]
+                         self._agnes_down.set()
++                    # Failure diag only fills an empty slot; it
++                    # must never overwrite the winner's (Pickle
++                    # seq1776 #2: late failed/abandoned threads
++                    # clobbered clean_diag in finally).
++                    with _diag_lock:
++                        if not _diag_won[0] and getattr(
++                                prov, "last_diag", None):
++                            self.meta["clean_diag"] = prov.last_diag
+                     raise
+-                finally:
+-                    if getattr(prov, "last_diag", None):
+-                        self.meta["clean_diag"] = prov.last_diag
++                with _diag_lock:
++                    if not _diag_won[0]:
++                        _diag_won[0] = True
++                        if getattr(prov, "last_diag", None):
++                            self.meta["clean_diag"] = prov.last_diag
++                return img
+             if self.speed_tier == "quality":
+-                # .16: clean also 3 keys at t0, first wins.
++                # .16: clean also keys at t0, first wins.
+                 img = _race_first(
+-                    [_clean_call] * RACE_AGNES_KEYS,
++                    [_clean_call] * _race_agnes_n(),
+                     max_wait=45.0).convert("RGB")
+             else:
+                 img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S,
+@@ -951,6 +977,11 @@
+                             break
+                         cond.wait(left)
+                     return bool(results) or alive[0] == 0
++            def _settled_failed():
++                # Snapshot under cond (Pickle seq1776 #3):
++                # daemon workers may still append after timeout.
++                with cond:
++                    return not results and bool(errors)
+             _spawned = {"agnes": 0, "cloudflare": 0}
+             _orig_spawn = _spawn
+             def _spawn_counted(fn, kind):
+@@ -960,13 +991,13 @@
+                 t0 = time.monotonic()
+                 _cf_avail = _CF().available()
+                 if self.speed_tier == "quality":
+-                    # Agnes 3 keys at t0; CF delayed hedge only.
+-                    for _ in range(RACE_AGNES_KEYS):
++                    # Agnes keys at t0; CF delayed hedge only.
++                    for _ in range(_race_agnes_n()):
+                         _spawn_counted(_agnes_call, "agnes")
+                     if not _wait_until(t0 + RACE_CF_HEDGE_AFTER_S):
+                         if _cf_avail:
+                             _spawn_counted(_cf_call, "cloudflare")
+-                    elif not results and errors and _cf_avail:
++                    elif _cf_avail and _settled_failed():
+                         # all Agnes settled failed fast: CF now,
+                         # do not wait out the hedge delay
+                         _spawn_counted(_cf_call, "cloudflare")
+@@ -1001,6 +1032,8 @@
+                         raise errors[0]
+                 raise TimeoutError(f"race slot exceeded {RACE_MAX_WAIT_S}s")
+             finally:
++                with cond:
++                    _errors_snap = list(errors)
+                 with _sink_lock:
+                     ok_diags = [d for _t, ok, d in sorted(_sink) if ok]
+                     _diag = (ok_diags[0] if ok_diags else
+@@ -1010,7 +1043,7 @@
+                         _diag["race_tier"] = self.speed_tier
+                         _diag["race_spawned"] = dict(_spawned)
+                         _diag["race_429"] = sum(
+-                            1 for e in errors if _is_429(e))
++                            1 for e in _errors_snap if _is_429(e))
+                     self._diag_tls.diag = _diag
+         if name == "cloudflare":
+             prov = _CF()
+@@ -1705,6 +1738,104 @@
          msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
              "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
  
@@ -114,7 +225,7 @@
  class Handler(BaseHTTPRequestHandler):
      def log_message(self, *a):
          pass
-@@ -1718,6 +1816,9 @@
+@@ -1718,6 +1849,9 @@
          self.wfile.write(body)
  
      def do_GET(self):
@@ -124,7 +235,7 @@
          path = urlparse(self.path).path
          if path == "/":
              try:
-@@ -1736,26 +1837,39 @@
+@@ -1736,26 +1870,39 @@
                                 "proxy": _proxy_display(
                                     _resolve_proxy())})
          if path == "/api/connect-test":
@@ -179,7 +290,7 @@
              return self._json({"results": results})
          if path == "/api/quota":
              import datetime
-@@ -1812,34 +1926,48 @@
+@@ -1812,34 +1959,48 @@
          self._json({"error": "not found"}, 404)
  
      def do_POST(self):
@@ -245,7 +356,7 @@
                  from providers import AgnesProvider
                  AgnesProvider._endpoint_cache = None
 --- providers.py.bak-20261226-pre-csrf18	2026-12-26 05:18:12.751764434 +0000
-+++ providers.py	2026-12-26 05:18:19.674952623 +0000
++++ providers.py	2026-12-26 05:20:58.849951396 +0000
 @@ -64,6 +64,26 @@
      return env
  
@@ -287,6 +398,16 @@
  
      def available(self):
          return bool(self.key)
+@@ -1013,9 +1028,6 @@
+                                 host, timeout=self.timeout)
+                             conn.sock = _s2
+                             pooled = False
+-                        else:
+-                            if _s2 is not None:
+-                                _s2.close()
+                     if conn is not None:
+                         pass  # reprobe survivor: fall to request
+                     else:
 --- README.md.bak-20261226-pre-csrf18	2026-12-26 05:18:12.753649191 +0000
 +++ README.md	2026-12-26 05:18:32.706952522 +0000
 @@ -108,7 +108,8 @@
@@ -304,3 +425,49 @@
 @@ -1 +1 @@
 -2026.12.26.17
 +2026.12.26.18
+--- /tmp/test_race16.remote.py	2026-12-26 05:23:02.230950446 +0000
++++ test_race16.py	2026-12-26 05:21:54.301950969 +0000
+@@ -211,5 +211,43 @@
+     _prov._tls_connect = _orig_tls
+     _prov.http.client.HTTPSConnection = _orig_conn
+ 
++# Pickle seq1776 #1: race fan-out capped by configured keys
++class _FakeAG:
++    def __init__(self, keys): self.keys = keys
++_real_AG = app._AG
++for _keys, _want in (([], 1), (['a'], 1), (['a', 'b'], 2),
++                     (['a', 'b', 'c', 'd'], 3)):
++    app._AG = lambda timeout=55, k=_keys: _FakeAG(k)
++    check(f'race fan-out cap keys={len(_keys)} -> {_want}',
++          app._race_agnes_n() == _want)
++app._AG = _real_AG
++
++# Pickle seq1776 #2: late failed clean threads must not
++# overwrite the winner's clean_diag
++class _CleanAG:
++    keys = ['a', 'b', 'c']
++    def __init__(self, timeout=55):
++        self.last_diag = None
++    def edit(self, base, prompt, slot=None):
++        if slot == 0:
++            self.last_diag = {'winner': True}
++            return Image.new('RGB', (64, 48))
++        time.sleep(0.3)
++        self.last_diag = {'winner': False}
++        raise RuntimeError('late loser')
++_job = app.FusionJob('cd', tempfile.mkdtemp())
++_job.base = Image.new('RGB', (64, 48))
++_real_detr = app._detr_person_count
++app._AG = _CleanAG
++app._detr_person_count = lambda img: 0
++try:
++    _job._do_clean_edit([(0, 0, 10, 10)], 0.5)
++    time.sleep(0.6)  # let late losers land
++    check('clean_diag stays winner after late failures',
++          _job.meta.get('clean_diag') == {'winner': True})
++finally:
++    app._AG = _real_AG
++    app._detr_person_count = _real_detr
++
+ print('FAILURES:', fails if fails else 'none')
+ sys.exit(1 if fails else 0)
