@@ -45,7 +45,8 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 <p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
 <p id=modeTip></p><p id=cleanWarn style="color:#fc9"></p>
 <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
-<p><button id=zip disabled>打包下载五张 (zip)</button> <span class=st id=info></span></p>
+<p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
+<p class=st id=proxyInfo></p>
 <div class=grid id=grid></div><div id=lb onclick="if(event.target===this)closeLb()"><img id=lbImg><div class=cap id=lbCap></div></div>
 <script>
 let jobId=null,timer=null,lastFile=null,jobMode=null,baseInfo='',lastJob=null,lbIdx=0,uploadSeq=0,dragDepth=0,internalDrag=false;const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -67,7 +68,9 @@ window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;setOver(false)
  if(f)upload(f);else info.textContent='没识别到图片文件，再拖一次底图进来';});
 file.onchange=()=>{const f=file.files[0];file.value='';upload(f);};
 document.addEventListener('paste',e=>{const f=[...(e.clipboardData?e.clipboardData.files:[])].find(x=>x.type.startsWith('image/'));if(f)upload(f);});
-async function chkUpd(){try{const r=await fetch('/api/update');const d=await r.json();document.getElementById('upd').textContent=d.msg||'';}catch(e){}}
+async function chkUpd(){try{const r=await fetch('/api/update');const d=await r.json();document.getElementById('upd').textContent=d.msg||'';
+ if(d.proxy)document.getElementById('proxyInfo').textContent='网络代理: '+d.proxy+'（PHOTO_FIVE_PROXY 可覆盖，none=直连）';
+ if(d.state==='done'&&!window._updAlerted){window._updAlerted=d.msg;alert(d.msg);}}catch(e){}}
 chkUpd();setInterval(chkUpd,5000);
 async function upload(f){if(!f)return;lastFile=f;const seq=++uploadSeq;
  // Immediate visible reaction + drop the old round at once, so a
@@ -100,6 +103,7 @@ function render(j){lastJob=j;document.getElementById('zip').disabled=!j.slots.so
    (['done','needs_review'].includes(s.status)?'<img title="点击放大" onclick="openLb('+s.slot_id+')" src="/api/jobs/'+jobId+'/slots/'+s.slot_id+'.jpg?t='+Date.now()+'">':'')+
    (s.gate_fails&&s.gate_fails.length?'<div class=st>闸:'+esc(s.gate_fails.join(','))+'</div>':'')+
   (s.manual_checklist?'<div class=st>人工核对(' + esc(s.manual_checklist_status||'pending') + '):'+esc(s.manual_checklist.join('/'))+'</div>':'')+
+   (s.diag?'<div class=st>诊断: '+esc(s.diag.provider||'')+' '+(esc(s.diag.endpoint||''))+' connect='+(s.diag.connect_ms??'-')+'ms gen='+(s.diag.gen_ms??'-')+'ms out='+esc(JSON.stringify(s.diag.out||''))+' proxy='+esc(s.diag.proxy||'')+'</div>':'')+
    (s.thumbnail_flag?'<div class=st>'+esc(s.thumbnail_flag)+'</div>':'')+
    (s.fail_reason?'<div class=st>'+esc(s.fail_reason)+'</div>':'')+
    '<br><button onclick="redraw('+s.slot_id+')">单张重抽</button>'+
@@ -116,6 +120,11 @@ async function redraw(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/redraw',{m
  clearInterval(timer);timer=setInterval(poll,2000);poll();}
 async function acceptSlot(n){await fetch('/api/jobs/'+jobId+'/slots/'+n+'/accept',{method:'POST'});poll();}
 document.getElementById('zip').onclick=()=>location='/api/jobs/'+jobId+'/download.zip';
+document.getElementById('copyDiag').onclick=async()=>{const j=lastJob;let t='photo-five 诊断\n版本: '+document.querySelector('h2 .st').textContent+'\n代理: '+document.getElementById('proxyInfo').textContent+'\n更新: '+document.getElementById('upd').textContent+'\n';
+ if(j){t+='job='+j.job_id+' mode='+j.mode+' base='+JSON.stringify(j.base_size||'')+' clean='+(j.clean_base||'')+'\n';
+  j.slots.forEach(s=>{t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\n';});}
+ try{await navigator.clipboard.writeText(t);info.textContent='诊断已复制，粘贴发回来即可';}
+ catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();info.textContent='诊断已复制（兼容模式）';}};
 </script></html>"""
 
 
@@ -142,7 +151,10 @@ from PIL import Image as _Image
 from providers import (ModelScopeProvider as _MS,
                        CloudflareProvider as _CF,
                        AgnesProvider as _AG,
-                       MockProvider as _MOCK)
+                       MockProvider as _MOCK,
+                       ProviderError as _ProviderError,
+                       proxy_display as _proxy_display,
+                       resolve_proxy as _resolve_proxy)
 import fusion_v3 as _v3
 from error_rules import (MANUAL_CHECKLIST as _MANUAL,
                          THUMB_MIN_PAIR_DIFF,
@@ -406,6 +418,7 @@ class FusionJob:
                      # misreported as gate_fails empty. Readers
                      # must wait for gates_status == complete.
                      "gates_status": "pending",
+                     "proxy": _proxy_display(_resolve_proxy()),
                      "cv2_available": _cv2_available(),
                      "created": time.time(), "notes": [],
                      "slots": [{"slot_id": i + 1, "depth_layer": self.mode,
@@ -419,6 +432,14 @@ class FusionJob:
             self.meta["notes"].append(
                 f"unknown PHOTO_FIVE_PROVIDER={_want!r}, using agnes")
         self.base = None
+        # Batch circuit breaker (2026-12-26): first Agnes CONNECT
+        # failure (dead route, WinError 10060 class) trips this;
+        # remaining slots + clean skip Agnes straight to CF
+        # instead of each slot re-burning connect timeouts.
+        # Generation slowness does NOT trip it (hedge's job).
+        self._agnes_down = threading.Event()
+        self._agnes_down_reason = ""
+        self._diag_tls = threading.local()
         self.shots = shots
         self.hedge_budget = HedgeBudget(max_hedges=5)  # every slot may truncate its tail once  # per batch
 
@@ -612,10 +633,25 @@ class FusionJob:
                   "composition, light and colours exactly as-is. "
                   "Add nobody and nothing new.")
         try:
+            if self._agnes_down.is_set():
+                raise _ProviderError(
+                    "Agnes circuit open (connect failure earlier "
+                    f"this batch): {self._agnes_down_reason}",
+                    retryable=True, kind="connect")
             _clean_slots = _AttemptSlots()
             def _clean_call():
-                return _AG(timeout=55).edit(
-                    self.base, prompt, slot=_clean_slots.take())
+                prov = _AG(timeout=55)
+                try:
+                    return prov.edit(self.base, prompt,
+                                     slot=_clean_slots.take())
+                except Exception as e:
+                    if getattr(e, "kind", None) == "connect":
+                        self._agnes_down_reason = str(e)[:200]
+                        self._agnes_down.set()
+                    raise
+                finally:
+                    if getattr(prov, "last_diag", None):
+                        self.meta["clean_diag"] = prov.last_diag
             img = run_hedged(_clean_call, 25.0, HedgeBudget(max_hedges=1),
                              max_wait=80.0).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
@@ -670,7 +706,7 @@ class FusionJob:
         return img, {"locked_band_mean_abs_diff":
                      round(float(abs(a - b).mean()), 2)}
 
-    def _agnes_plain(self, shot, slot=0):
+    def _agnes_plain(self, shot, slot=0, diag_sink=None):
         """Agnes whole-frame edit (30.3s measured), no paste-back.
 
         The old museum sign-region lockback paste was removed
@@ -678,7 +714,21 @@ class FusionJob:
         trapezoid of the base image, which is exactly the pasted-on
         look the owner ruled out and wrong for other scene types.
         Whole-frame fusion only."""
-        return _AG(timeout=55).edit(self.base, self._prompt(shot), slot=slot)
+        prov = _AG(timeout=55)
+        try:
+            return prov.edit(self.base, self._prompt(shot), slot=slot)
+        except Exception as e:
+            if getattr(e, "kind", None) == "connect":
+                self._agnes_down_reason = str(e)[:200]
+                self._agnes_down.set()
+            raise
+        finally:
+            # Hedge runs this in a worker thread: thread-local
+            # would be lost, so also append to the caller's sink.
+            d = getattr(prov, "last_diag", None)
+            self._diag_tls.diag = d
+            if diag_sink is not None and d:
+                diag_sink.append(d)
 
     def _provider_edit(self, name, shot, slot=0):
         """One engine call. Only Agnes is hedged (60s; ~30s measured).
@@ -687,16 +737,33 @@ class FusionJob:
         (Pickle seq1334) -- fallbacks and explicit ModelScope /
         Cloudflare / mock run direct, never hedged."""
         if name == "agnes":
+            if self._agnes_down.is_set():
+                # Connect failure already proven this batch: do
+                # not hedge, do not re-probe -- straight to CF.
+                raise _ProviderError(
+                    "Agnes circuit open (connect failure earlier "
+                    f"this batch): {self._agnes_down_reason}",
+                    retryable=True, kind="connect")
             _attempt = [0]
+            _sink = []
             def _call():
                 _attempt[0] += 1
                 # Hedge duplicate goes to the NEXT key (slot+1),
                 # not the same busy key/semaphore as the original.
                 return self._agnes_plain(
-                    shot, slot + _attempt[0] - 1)
-            return run_hedged(_call, 35.0, self.hedge_budget, max_wait=95.0)
+                    shot, slot + _attempt[0] - 1, diag_sink=_sink)
+            try:
+                return run_hedged(_call, 35.0, self.hedge_budget,
+                                  max_wait=95.0)
+            finally:
+                if _sink:
+                    self._diag_tls.diag = _sink[-1]
         if name == "cloudflare":
-            return _CF().edit(self.base, self._prompt(shot))
+            prov = _CF()
+            try:
+                return prov.edit(self.base, self._prompt(shot))
+            finally:
+                self._diag_tls.diag = getattr(prov, "last_diag", None)
         if name == "modelscope":
             return _MS(timeout=600).edit(self.base, self._prompt(shot))
         return _MOCK().edit(self.base, self._prompt(shot))
@@ -734,7 +801,8 @@ class FusionJob:
                        "gate_fails", "face_gate", "face_gate_detail",
                        "gate_skipped", "provider", "manual_checklist",
                        "manual_checklist_status", "composition",
-                       "output_size", "retry_note",
+                       "output_size", "retry_note", "diag",
+                       "attempts",
                        "clean_base_needs_review"):
                 slot.pop(_k, None)
             slot["status"] = "running"
@@ -767,6 +835,7 @@ class FusionJob:
         # free engines in preference order (Agnes, Cloudflare,
         # ModelScope last). Explicit mock stays offline: no fallback
         # to a real engine.
+        failures = []
         if self.provider_name == "mock":
             chain = ["mock"]
         else:
@@ -776,9 +845,15 @@ class FusionJob:
             chain = [self.provider_name] + [
                 n for n in ("agnes", "cloudflare")
                 if n != self.provider_name]
-        failures = []
+            if self._agnes_down.is_set() and "agnes" in chain \
+                    and len(chain) > 1:
+                chain.remove("agnes")
+                failures.append(
+                    "agnes skipped (circuit open: connect failure "
+                    f"earlier this batch: {self._agnes_down_reason})")
         for pname in chain:
             slot["stage"] = f"生成中({pname})"
+            self._diag_tls.diag = None
             try:
                 try:
                     img = self._provider_edit(pname, shot, i)
@@ -826,6 +901,12 @@ class FusionJob:
                 break
             except Exception as e:  # noqa: BLE001 - free fallbacks
                 failures.append(f"{pname} failed ({e})"[:200])
+            finally:
+                _d = getattr(self._diag_tls, "diag", None)
+                if _d:
+                    slot.setdefault("attempts", []).append(_d)
+                    slot["diag"] = _d
+                    self._diag_tls.diag = None
         else:
             slot["status"] = "failed"
             slot["stage"] = "失败"
@@ -1277,31 +1358,53 @@ def _self_update():
         return
     UPDATE_STATUS.update(state="downloading",
         msg="发现新版 " + remote + "，下载中…")
-    staged = {}
-    for name in UPDATE_FILES:
-        data = None
-        for base in [base_used] + [b for b in UPDATE_BASES if b != base_used]:
+    # Anti-mixed-version (2026-12-26): all 11 files come from ONE
+    # source. The old per-file fallback could assemble a set
+    # spanning two versions when CDNs lagged at different rates.
+    # A source that cannot serve the whole set is abandoned as a
+    # whole; the next source restarts the set from scratch.
+    # Consistency gate before anything is replaced: staged
+    # VERSION must equal the advertised remote version and every
+    # .py must compile.
+    ordered = [base_used] + [b for b in UPDATE_BASES if b != base_used]
+    staged = None
+    for base in ordered:
+        cand = {}
+        for name in UPDATE_FILES:
             try:
                 data = _fetch(base + name + "?t=" + str(int(time.time())),
                               timeout=20)
-                if data:
-                    break
             except Exception:
-                continue
-        if not data:
-            UPDATE_STATUS.update(state="fail",
-                msg="新版 " + remote + " 下载失败（" + name +
-                    "），仍用 " + local)
-            return
-        staged[name] = data
+                data = None
+            if not data:
+                cand = None
+                break
+            cand[name] = data
+        if cand is None:
+            continue
+        if cand["VERSION"].decode("utf-8", "replace").strip() != remote:
+            continue  # this source's set is not the advertised version
+        try:
+            for name, data in cand.items():
+                if name.endswith(".py"):
+                    compile(data.decode("utf-8"), name, "exec")
+        except Exception:
+            continue
+        staged = cand
+        break
+    if not staged:
+        UPDATE_STATUS.update(state="fail",
+            msg="新版 " + remote + " 下载失败（无单一更新源能整套"
+                "下齐 11 文件），仍用 " + local)
+        return
     for name, data in staged.items():
         tmp = os.path.join(ROOT, name + ".upd")
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, os.path.join(ROOT, name))
     UPDATE_STATUS.update(state="done",
-        msg="新版 " + remote + " 已下载，关掉再双击 exe 即生效")
-
+        msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
+            "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -1330,7 +1433,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/api/update":
-            return self._json(UPDATE_STATUS)
+            return self._json({**UPDATE_STATUS,
+                               "proxy": _proxy_display(
+                                   _resolve_proxy())})
         if path == "/api/quota":
             import datetime
             qpath = os.path.join(JOBS_DIR, "quota.json")
