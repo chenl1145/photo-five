@@ -792,26 +792,69 @@ PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
 # back-view with backpack / adult holding child's hand) and the
 # whole frame looked AI. Persona pool sampled per plan/job, five
 # slots distinct, those two templates banned as defaults.
-_PERSONA_POOL = [
-    "an elderly man in a flat cap and loose jacket strolling slowly, hands behind his back",
-    "a middle-aged woman in a floral blouse carrying a cloth shopping bag, mid-stride",
-    "a university student in a hoodie holding a book, glancing sideways",
-    "a young man in a denim jacket pushing a bicycle beside him",
-    "a woman in a long coat raising her phone to photograph the scene",
-    "an older couple walking arm in arm at an easy pace",
-    "a delivery rider in a helmet resting beside his scooter, checking his phone",
-    "a grandmother with a small shopping trolley pausing to look around",
-    "a man in a work shirt carrying a thermos, walking with a slight stoop",
-    "two friends in casual sportswear chatting as they walk, one gesturing",
-    "a woman in a sun hat walking a small leashed dog",
-    "a teenager in a tracksuit with a skateboard under one arm",
-    "an office worker in a blazer holding a coffee cup, hurrying past",
-    "a stocky man in a polo shirt fanning himself with a folded newspaper",
-    "a young woman in a knit sweater sitting sideways, legs crossed, looking away",
-    "a retired man in a vest doing slow morning stretches",
-    "a mother in a cardigan pushing an empty stroller, looking at shopfronts",
-    "a man in a rain jacket with an umbrella hooked over his wrist",
+# (text, envs, person_count, compatible actions) -- .37 Pickle
+# seq1848: pool split indoor/outdoor (no stroller/rider/dog/
+# bicycle/skateboard indoors) and filtered by slot count/action
+# so a sit slot never gets a walking persona, count=1 never a
+# couple, etc.
+_PERSONAS = [
+    ("an elderly man in a flat cap and loose jacket strolling slowly, hands behind his back", ("outdoor", "semi"), 1, ("walk", "stand")),
+    ("a middle-aged woman in a floral blouse carrying a cloth shopping bag, mid-stride", ("indoor", "outdoor", "semi"), 1, ("walk",)),
+    ("a university student in a hoodie holding a book, glancing sideways", ("indoor", "outdoor", "semi"), 1, ("stand", "walk")),
+    ("a young man in a denim jacket pushing a bicycle beside him", ("outdoor",), 1, ("walk",)),
+    ("a woman in a long coat raising her phone to photograph the scene", ("indoor", "outdoor", "semi"), 1, ("stand",)),
+    ("an older couple walking arm in arm at an easy pace", ("indoor", "outdoor", "semi"), 2, ("walk", "stand")),
+    ("a delivery rider in a helmet resting beside his scooter, checking his phone", ("outdoor",), 1, ("stand",)),
+    ("a grandmother with a small shopping trolley pausing to look around", ("indoor", "outdoor", "semi"), 1, ("stand", "walk")),
+    ("a man in a work shirt carrying a thermos, walking with a slight stoop", ("indoor", "outdoor", "semi"), 1, ("walk",)),
+    ("two friends in casual sportswear chatting as they walk, one gesturing", ("indoor", "outdoor", "semi"), 2, ("walk", "stand")),
+    ("a woman in a sun hat walking a small leashed dog", ("outdoor",), 1, ("walk", "stand")),
+    ("a teenager in a tracksuit with a skateboard under one arm", ("outdoor", "semi"), 1, ("stand", "walk")),
+    ("an office worker in a blazer holding a coffee cup, hurrying past", ("indoor", "outdoor", "semi"), 1, ("walk",)),
+    ("a stocky man in a polo shirt fanning himself with a folded newspaper", ("indoor", "outdoor", "semi"), 1, ("stand",)),
+    ("a young woman in a knit sweater sitting sideways, legs crossed, looking away", ("indoor", "outdoor", "semi"), 1, ("sit",)),
+    ("a retired man in a vest doing slow morning stretches", ("outdoor", "semi"), 1, ("stand",)),
+    ("a mother in a cardigan pushing an empty stroller, looking at shopfronts", ("outdoor", "semi"), 1, ("walk", "stand")),
+    ("a man in a rain jacket with an umbrella hooked over his wrist", ("outdoor",), 1, ("walk", "stand")),
+    ("a woman in a cardigan holding a shopping basket, browsing slowly", ("indoor", "semi"), 1, ("walk", "stand")),
+    ("a man in a sweater sitting with a cup, looking sideways", ("indoor", "semi"), 1, ("sit",)),
+    ("two colleagues in shirts standing and talking quietly, one holding a folder", ("indoor", "semi"), 2, ("stand",)),
+    ("an elderly woman sitting with a cloth bag on her lap", ("indoor", "outdoor", "semi"), 1, ("sit",)),
+    ("a young man leaning casually with arms folded, looking away", ("indoor", "outdoor", "semi"), 1, ("lean", "stand")),
+    ("a woman in a blouse leaning on one elbow, chin resting on her hand", ("indoor", "semi"), 1, ("lean", "sit")),
 ]
+_PERSONA_POOL = [p[0] for p in _PERSONAS]
+
+
+def _pick_persona(env, count, action, used):
+    """Persona matching env + exact count + action, unused first.
+    Indoor ban is hard; action relaxes before env ever does."""
+    rng = random.SystemRandom()
+    tiers = [
+        [p for p in _PERSONAS if env in p[1] and p[2] == count
+         and action in p[3]],
+        [p for p in _PERSONAS if env in p[1] and p[2] == count],
+        [p for p in _PERSONAS if env in p[1]],
+    ]
+    for tier in tiers:
+        if not tier:
+            continue
+        fresh = [p[0] for p in tier if p[0] not in used]
+        # Tier exhausted: reuse inside the tier rather than
+        # relaxing count/action (seq1848 conflict returns).
+        pick = rng.choice(fresh or [p[0] for p in tier])
+        used.add(pick)
+        return pick
+    generic = {  # env-safe fallback, never outdoor-only props
+        "sit": "one ordinary person sitting naturally, looking away",
+        "lean": "one ordinary person leaning naturally, looking away",
+        "walk": "one ordinary person walking naturally, mid-stride",
+    }.get(action, "one ordinary person standing naturally, looking away")
+    if count >= 2:
+        generic = generic.replace("one ordinary person",
+                                  f"{count} ordinary people", 1)
+    used.add(generic)
+    return generic
 _ANTI_AI = (
     " REAL PHONE SNAPSHOT, NOT AI ART: candid unposed moment, "
     "natural imperfect framing, slight phone grain and mild JPEG "
@@ -1247,7 +1290,7 @@ def _validate_plan(raw):
     zone_surfaces = " ".join(z["surface"].lower()
                              for z in zones.values())
     clean_slots, placements, seen_za = [], [], set()
-    _personas = random.SystemRandom().sample(_PERSONA_POOL, 5)
+    _used_personas = set()
     person_slots = 0
     for i, (s_raw, p_raw) in enumerate(
             zip(slots, raw["placements"])):
@@ -1332,7 +1375,9 @@ def _validate_plan(raw):
                 lock += ("; never on " + " or ".join(forbid_surfaces))
             lock += ("; never invent stairs/bridge/platform/"
                      "doorway/window/road/railing/steps to stand on.")
-            lock += (f" Person in this slot: {_personas[i]}, "
+            lock += (f" Person in this slot (exactly {count} "
+                     f"{'person' if count == 1 else 'people'}): "
+                     f"{_pick_persona(env, count, action, _used_personas)}, "
                      "East Asian, candid unposed posture, face "
                      "turned away/side/bowed, no clear front face; "
                      "NOT a lone back-view backpack template, NOT "

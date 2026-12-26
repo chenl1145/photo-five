@@ -84,7 +84,7 @@ SHOTS = [
      "SHOT 3, close low-angle shot: phone held low looking slightly up, "
      "golden-hour warm backlight with gentle lens flare. A woman in a long coat photographing the scene with her phone, NEAR RIGHT, strong side profile, "
      "about 35% of frame height, facing left toward "
-     "the scene, the background softly blurred, warm rim light on his "
+     "the scene, the background softly blurred, warm rim light on her "
      "shoulders, long shadow stretching toward the camera."),
     ("4_frame_left_early",
      "SHOT 4, medium-wide shot framed with a natural foreground element "
@@ -99,7 +99,7 @@ SHOTS = [
      "lights present in the scene glowing warm, phone night-photo look "
      "with slight grain and warm-cool color contrast. A student in a hoodie holding a book, CENTER-LEFT, strong side profile mid-stride, "
      "about 25% of frame height, face in profile, "
-     "warm light spilling on his jacket, soft evening shadow."),
+     "warm light spilling on their jacket, soft evening shadow."),
 ]
 
 def run_one(engine, name, shot, base):
