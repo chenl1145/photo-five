@@ -291,6 +291,14 @@ def detect_face_boxes(img):
         cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     if cascade.empty():
         return []
+    # .15 fastest: Haar on a 2400px original per slot was a
+    # multi-second CPU tax x5 parallel. Boxes are normalised,
+    # so detecting at <=1280px long edge keeps coordinates.
+    if max(img.size) > 1280:
+        _sc = 1280 / max(img.size)
+        img = img.resize((max(16, round(img.size[0] * _sc)),
+                          max(16, round(img.size[1] * _sc))),
+                         Image.LANCZOS)
     grey = cv2.cvtColor(np.asarray(img.convert("RGB")),
                         cv2.COLOR_RGB2GRAY)
     ms = max(24, int(img.size[1] * 0.03))
