@@ -13,14 +13,16 @@ def check(name, cond):
     print(('PASS' if cond else 'FAIL'), name)
     if not cond: fails.append(name)
 
-check('race CF first, Agnes at 6s / Agnes dup 16s / clean hedge 10s',
+check('fast tier CF first, Agnes at 6s / Agnes dup 16s / clean hedge 10s',
       app.RACE_AGNES_AFTER_S == 6.0 and app.RACE_AGNES_DUP_AFTER_S == 16.0
       and app.CLEAN_HEDGE_AFTER_S == 10.0)
+check('.16 quality default constants: 3 keys t0, CF hedge 20s',
+      app.RACE_AGNES_KEYS == 3 and app.RACE_CF_HEDGE_AFTER_S == 20.0)
 _src = open('providers.py').read()
 check('upload cap 1024/q80', 'max(w, h) > 1024' in _src
       and 'quality=80' in _src)
-check('per-key cap default 3',
-      '"AGNES_PER_KEY_CONCURRENCY", "3"' in _src)
+check('per-key cap default 6 (.16 race)',
+      '"AGNES_PER_KEY_CONCURRENCY", "6"' in _src)
 check('keep-alive pool present', '_pool_put' in _src and 'warm_endpoint' in _src)
 
 # socks5 _urlopen goes through tunnel, not ProxyHandler
@@ -86,7 +88,7 @@ orig_ag, orig_cf = app._AG, app._CF
 app._AG, app._CF = SlowAG, FastCF
 try:
     import tempfile
-    job = app.FusionJob('t15', tempfile.mkdtemp())
+    job = app.FusionJob('t15', tempfile.mkdtemp(), speed_tier='fast')
     job.base = Image.new('RGB', (100, 80))
     t0 = time.time()
     img = job._provider_edit('agnes', 'shot', 0)
