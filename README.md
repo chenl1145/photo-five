@@ -108,7 +108,8 @@ Agnes 429 先短退避（默认 8s，`PHOTO_FIVE_429_BACKOFF_S`）重试
 | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | Cloudflare Workers AI 免费档；令牌在 `.env`（0600），2026-12-25 已实测验通 |
 | `PHOTO_FIVE_ALLOW_MOCK=1` | 允许 mock 合成引擎进兜底池（离线演示，非 AI） |
 | `PHOTO_FIVE_PORT` | 端口，默认 8765 |
-| `PHOTO_FIVE_PROXY` | 代理覆盖（环境变量或 `.env`）：如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`；`none`=强制直连。不设时读系统代理（环境变量/Windows 注册表）。页面顶部显示当前代理 host（无凭据） |
+| `PHOTO_FIVE_PROXY` | 代理覆盖（环境变量或 `.env`）：如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`（可带账号密码、IPv6，端口 1–65535）；`none`=强制直连。不设时读系统代理（环境变量/Windows 注册表）。页面顶部显示当前代理 host（无凭据）。保存接口只收同源 JSON（Host/Origin/Sec-Fetch-Site 校验，防恶意网页跨站改代理） |
+| `AGNES_RELAY_BASE` | Agnes 中转基址，默认主人自用 Cloudflare Worker `agnes-relay.1006116687.workers.dev`，与 `.com`/`.cn` 直连竞速、胜出时 Agnes key 与底图经该 Worker 转发；`none`=关中转只走直连。**含个人 Worker 默认值的 exe 不要外传** |
 
 **连接诊断（2026-12-26）**：Agnes 首次调用并发探针竞速
 `.com`/`.cn`（只连 TCP+TLS、不发请求不烧额度，5s 内胜者缓存）；
