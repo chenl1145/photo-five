@@ -1,0 +1,471 @@
+--- app.py.bak-20261226-pre-plan23	2026-12-26 06:59:07.401109084 +0000
++++ app.py	2026-12-26 07:04:50.231146234 +0000
+@@ -53,7 +53,8 @@
+ <label><input type=radio name=tier value=quality checked> 稳质档（默认，Agnes 三 key 齐发优先，Cloudflare 只兜底）</label>
+ <label><input type=radio name=tier value=fast> 最快档（Cloudflare 先发竞速，快但画质弱）</label></p>
+ <p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
+-<p id=modeTip></p><p id=cleanWarn style="color:#fc9"></p>
++<p>场景判断：<label><input type=checkbox id=planToggle checked> 先看图判断室内/室外再生成（适合加什么/减什么，不乱加乱减；关掉退回规定五变体）</label></p>
++<p id=modeTip></p><p id=planInfo style="color:#9d9"></p><p id=cleanWarn style="color:#fc9"></p>
+ <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
+ <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
+ <p class=st id=proxyInfo></p>
+@@ -111,14 +112,15 @@
+  // second base image never looks ignored and stale polls cannot
+  // repaint the previous five over the new round.
+  clearInterval(timer);jobId=null;lastJob=null;document.getElementById('zip').disabled=true;
+- document.getElementById('cleanWarn').textContent='';document.getElementById('modeTip').textContent='';
++ document.getElementById('cleanWarn').textContent='';document.getElementById('modeTip').textContent='';document.getElementById('planInfo').textContent='场景判断中…';
+  info.textContent='已识别新底图「'+(f.name||'粘贴的图片')+'」，正在生成五张…';
+  document.getElementById('grid').innerHTML=[1,2,3,4,5].map(n=>'<div class=card><div class=st>#'+n+' · 生成中…</div></div>').join('');
+  window.scrollTo({top:0,behavior:'smooth'});
+  try{
+   const mode=document.querySelector('input[name=mode]:checked').value;
+   const tier=document.querySelector('input[name=tier]:checked').value;
+-  const r=await fetch('/api/jobs?mode='+mode+'&tier='+tier,{method:'POST',body:await f.arrayBuffer(),
++  const plan=document.getElementById('planToggle').checked?'on':'off';
++  const r=await fetch('/api/jobs?mode='+mode+'&tier='+tier+'&plan='+plan,{method:'POST',body:await f.arrayBuffer(),
+     headers:{'Content-Type':f.type||'application/octet-stream'}});
+   const j=await r.json().catch(()=>({}));
+   if(seq!==uploadSeq)return;
+@@ -134,7 +136,11 @@
+   if(j.gates_status==='complete'&&j.slots.every(s=>['done','failed','needs_review','cancelled'].includes(s.status))){clearInterval(timer);
+    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
+  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
+-function render(j){lastJob=j;const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
++function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementById('planInfo');
++ if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
++ else if(_p.status==='fallback')_pi.textContent='场景判断未成（'+(_p.note||'超时')+'），已退回规定五变体';
++ else if(_p.status==='off')_pi.textContent='场景判断已关，规定五变体';
++ else _pi.textContent='场景判断中…';const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
+  j.slots.forEach(s=>{const c=document.createElement('div');c.className='card';
+   c.innerHTML='<div class=st>#'+esc(s.slot_id)+' '+esc(s.depth_layer)+' · '+esc(s.subject_type)+'/'+esc(s.pose_or_state)+' · '+esc(s.status)+
+    (s.status==='running'&&s.started_at_ms?' · <span class=live data-t="'+esc(s.started_at_ms)+'">'+((Date.now()-s.started_at_ms)/1000).toFixed(1)+'s</span> · '+esc(s.stage||'生成中'):(s.elapsed_ms?' · '+(s.elapsed_ms/1000).toFixed(1)+'s':''))+(s.variant_label?' · 变体:'+esc(s.variant_label):'')+
+@@ -530,9 +536,270 @@
+     raise TimeoutError(f"race exceeded {max_wait}s")
+ 
+ 
++# --- scene planner (.23, owner 2026-12-26: indoor bases were being
++# forced through the fixed outdoor weather variants and given a
++# sky; judge the scene first, add/remove only what fits, five
++# shots never cookie-cutter). A vision model looks at the base
++# and returns structured judgement + five bespoke slot sentences.
++# Runs parallel with clean/DETR; slots wait at most PLAN_WAIT_S,
++# timeout/failure falls back to the fixed five variants and never
++# blocks generation. Model: Agnes chat vision on the SAME keys /
++# .cn-reachable endpoint as image gen (measured 2026-12-26:
++# agnes-3.0-flash indoor 3.5s / outdoor 2.5s, env judged right;
++# agnes-2.5-flash 4.1/7.7s raced as backup, first valid wins).
++PLAN_WAIT_S = float(os.environ.get("PHOTO_FIVE_PLAN_WAIT_S", "8"))
++PLAN_MODELS = [m.strip() for m in os.environ.get(
++    "PHOTO_FIVE_PLAN_MODELS",
++    "agnes-3.0-flash,agnes-2.5-flash").split(",") if m.strip()]
++PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
++
++_PLAN_PROMPT = (
++    "You are the scene planner for a photo-variation tool. Look at "
++    "this base photo and judge it before any edit. Reply ONLY one "
++    "JSON object, no markdown, with keys: "
++    '"env": "indoor"|"outdoor"|"semi" (semi = covered porch / '
++    "greenhouse / station canopy, sky partly visible), "
++    '"scene": short Chinese scene name, '
++    '"light": short Chinese current light, '
++    '"elements": up to 8 short Chinese names of what is present, '
++    '"add_ok": up to 5 things that would NATURALLY belong here '
++    "(people types, everyday items, atmosphere), Chinese, "
++    '"remove_ok": up to 4 things that may be removed -- ONLY '
++    "original people, original animals, original vehicles, "
++    "clutter/trash/small distracting items; NEVER the main "
++    "subject, buildings, furniture, fixtures, signs or landscape, "
++    '"forbid": up to 5 edits that must NOT happen here, Chinese, '
++    '"slots": EXACTLY 5 English shot sentences, one per output '
++    "image, each 25-60 words, all five clearly different from "
++    "each other and tailored to THIS scene (not generic). "
++    "Slot rules: (a) vary light/atmosphere in a way that fits the "
++    "env -- indoor: window light, lamp warmth, time-of-day feel "
++    "through existing windows, NEVER sky, weather, rain, sunset "
++    "sky or outdoor scenery; outdoor: weather/sky may vary; "
++    "semi: keep the cover structure, light through it may vary. "
++    "(b) MANDATORY stagger unless the base is a tiny close-up "
++    "with no room for a person: slot1 = ONE person who fits this "
++    "place (indoor: seated/standing naturally, e.g. at a table or "
++    "counter; outdoor: walking/standing mid-far), slot2 = item-"
++    "only or nothing added, slot3 = DIFFERENT people (pair/group/"
++    "parent-child if it fits) in a different zone, slot4 = "
++    "nothing added, clutter/originals removed, light only, "
++    "slot5 = person or item in yet another zone with the most "
++    "different light. People East Asian, everyday Chinese "
++    "clothing, back/side profile, no clear front face, never "
++    "extreme foreground, mutually exclusive positions. Small "
++    "tabletop items alone do NOT differentiate a slot -- light "
++    "step plus subject/zone must read at thumbnail size. "
++    "(c) Add or remove "
++    "ONLY what fits; never invent structures, signs, windows or "
++    "furniture; keep sign text and main subject untouched. "
++    "(d) Each sentence names its light, its add/remove choice "
++    "and its position zone, so the five differ at thumbnail size."
++)
++
++# Outdoor-weather words that must never reach an indoor slot
++# sentence (planner slip guard; the indoor common block also
++# forbids them, this scrubs the sentence itself).
++_INDOOR_BAN_RE = re.compile(
++    r"(?i)\b(sky|sunset|sunrise|golden hour|blue hour|rain|"
++    r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
++    r"outdoor|street|garden|forest|mountain|beach)\b")
++# remove_ok items naming protected things are dropped, whatever
++# the planner said (measured slip: it offered removing the cafe
++# counter and the stone dragon itself).
++_SLOT_REMOVE_PROTECTED_RE = re.compile(
++    r"(?i)\b(remov\w*|delet\w*|taking away)\b[^,.;]*?\b"
++    r"(chair|table|counter|plant|furniture|fixture|sign|menu|"
++    r"window|door|wall|lamp|dragon|waterfall|bridge|tree|"
++    r"railing|steps?)\b[^,.;]*")
++_REMOVE_BAN = ("柜台", "桌", "椅", "建筑", "招牌", "菜单", "龙",
++               "瀑布", "山", "桥", "树", "窗", "门", "墙", "灯",
++               "counter", "table", "chair", "building", "sign",
++               "dragon", "waterfall", "bridge", "window", "wall")
++
++
++def _plan_clean_list(v, cap, ban=()):
++    out = []
++    if isinstance(v, list):
++        for x in v:
++            s = str(x).strip()[:40]
++            if s and not any(b in s.lower() for b in ban):
++                out.append(s)
++            if len(out) >= cap:
++                break
++    return out
++
++
++def _validate_plan(raw):
++    """Structured judgement or None. Anything malformed -> None
++    (caller falls back to fixed variants; never half-plan)."""
++    if not isinstance(raw, dict):
++        return None
++    env = str(raw.get("env", "")).strip().lower()
++    if env not in ("indoor", "outdoor", "semi"):
++        return None
++    slots = raw.get("slots")
++    if not isinstance(slots, list) or len(slots) != 5:
++        return None
++    clean_slots = []
++    for s in slots:
++        s = " ".join(str(s).split())[:420]
++        if len(s) < 30:
++            return None
++        if env == "indoor":
++            s = _INDOOR_BAN_RE.sub("interior light", s)
++        s = _SLOT_REMOVE_PROTECTED_RE.sub(
++            r"\1 clutter only", s)
++        clean_slots.append(s)
++    if len(set(clean_slots)) < 5:
++        return None
++    return {
++        "env": env,
++        "scene": str(raw.get("scene", ""))[:40],
++        "light": str(raw.get("light", ""))[:40],
++        "elements": _plan_clean_list(raw.get("elements"), 8),
++        "add_ok": _plan_clean_list(raw.get("add_ok"), 5),
++        "remove_ok": _plan_clean_list(raw.get("remove_ok"), 4,
++                                      ban=_REMOVE_BAN),
++        "forbid": _plan_clean_list(raw.get("forbid"), 5),
++        "slots": clean_slots,
++    }
++
++
++def _plan_parse_text(txt):
++    txt = (txt or "").strip()
++    if txt.startswith("```"):
++        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
++    try:
++        return _validate_plan(json.loads(txt))
++    except Exception:
++        m = re.search(r"\{.*\}", txt, re.S)
++        if m:
++            try:
++                return _validate_plan(json.loads(m.group(0)))
++            except Exception:
++                return None
++    return None
++
++
++def _plan_call(img, model, key, base, timeout):
++    import base64 as _b64
++    import urllib.request as _ur
++    from providers import _urlopen as _p_urlopen
++    small = img.convert("RGB").copy()
++    small.thumbnail((768, 768))
++    buf = _io.BytesIO()
++    small.save(buf, "JPEG", quality=80)
++    uri = ("data:image/jpeg;base64,"
++           + _b64.b64encode(buf.getvalue()).decode())
++    body = json.dumps({
++        "model": model, "max_tokens": 1100, "temperature": 0.8,
++        "messages": [{"role": "user", "content": [
++            {"type": "text", "text": _PLAN_PROMPT},
++            {"type": "image_url",
++             "image_url": {"url": uri}}]}]}).encode()
++    req = _ur.Request(
++        base.rstrip("/") + "/chat/completions", data=body,
++        headers={"Authorization": "Bearer " + key,
++                 "Content-Type": "application/json"})
++    with _p_urlopen(req, timeout) as resp:
++        d = json.loads(resp.read(2_000_000))
++    plan = _plan_parse_text(
++        d["choices"][0]["message"]["content"])
++    if plan is not None:
++        plan["model"] = model
++        plan["endpoint"] = urlparse(base).hostname
++    return plan
++
++
++def _plan_scene(img, timeout=None):
++    """Race planner models on Agnes keys/bases; first valid
++    structured plan wins. .cn first (owner network: .cn通,
++    .com/relay不通, measured 2026-12-26); relay skipped (it
++    forwards image gen only). None on any failure/timeout."""
++    if PLAN_FN is not None:
++        return _validate_plan(PLAN_FN(img))
++    timeout = PLAN_WAIT_S if timeout is None else timeout
++    prov = _AG(timeout=timeout)
++    if not prov.available() or not PLAN_MODELS:
++        return None
++    bases = [b for b in prov.bases
++             if "workers.dev" not in b]
++    bases.sort(key=lambda b: 0 if b.endswith(".cn/v1") else 1)
++    if not bases:
++        return None
++    deadline = time.monotonic() + timeout
++    # Race models x bases in parallel: sequential base fallback
++    # measured 7.8s when .cn stalled before .com answered;
++    # first valid plan wins, chat quota is cheap/free.
++    fns = []
++    for i, model in enumerate(PLAN_MODELS[:2]):
++        for j, base in enumerate(bases):
++            key = prov.keys[(i + j) % len(prov.keys)]
++            def _fn(model=model, key=key, base=base):
++                left = deadline - time.monotonic()
++                if left <= 0.5:
++                    raise TimeoutError("planner timeout")
++                plan = _plan_call(img, model, key, base, left)
++                if plan is None:
++                    raise ValueError("plan parse/validate failed")
++                return plan
++            fns.append(_fn)
++    try:
++        return _race_first(fns, max_wait=timeout)
++    except Exception:
++        return None
++
++
++# Indoor common block: replaces the sky/weather common when the
++# planner judged indoor. Baseline rules (composition lock, people
++# rules, HARD_RULES) unchanged; only the light vocabulary and the
++# no-sky guarantee differ.
++_INDOOR_COMMON_LOCKED = (
++    "Keep the exact same camera angle, composition and geometry "
++    "as the reference image: every existing wall, window, door, "
++    "fixture, furniture piece, sign, object and background element "
++    "stays in exactly the same place, same shape and proportions; "
++    "any visible sign/menu text stays legible and unaltered. This "
++    "is an INDOOR scene: NEVER add sky, weather, rain, sunset, "
++    "outdoor scenery or new windows; the view through existing "
++    "windows stays plausible and secondary. Vary only the "
++    "interior light as described below -- window daylight "
++    "direction/softness, lamp warmth, time-of-day feel -- and "
++    "relight the WHOLE room consistently for it: walls, floor, "
++    "furniture, reflections and people's light all match, no "
++    "pasted-on layer. Candid smartphone snapshot taken on the "
++    "spot: people truly present, never pasted on, natural contact "
++    "shadow on floor/chair, correct perspective scale, clothing "
++    "detail visible, slight phone-photo grain, natural snapshot "
++    "tones, not a cinematic poster. People default to East Asian "
++    "appearance with everyday Chinese casual clothing. Every "
++    "person's face is turned away, bowed, in side profile or "
++    "softly blurred; nobody looks at the camera and no clear "
++    "front face is visible. "
++)
++_INDOOR_COMMON_MULTI = (
++    "Use the reference image ONLY to identify this exact indoor "
++    "place and its existing walls, windows, fixtures, furniture, "
++    "signs and layout; do not invent elements from another place. "
++    "Re-render the ENTIRE room as a brand-new candid smartphone "
++    "photo taken in this same room from a different camera "
++    "position, in different interior light as described. This is "
++    "an INDOOR scene: NEVER add sky, weather, rain, sunset or "
++    "outdoor scenery; vary window daylight and lamp warmth only. "
++    "People East Asian appearance with everyday Chinese casual "
++    "clothing, no clearly visible front face (back, side profile, "
++    "bowed head or softly blurred), lit by the same room light, "
++    "natural contact shadow, correct perspective scale, "
++    "phone-photo grain and color. Any sign/menu text visible and "
++    "in focus must match the reference exactly, never garbled. "
++    "No watermark, no pasted-on look. "
++)
++
++
+ class FusionJob:
+     def __init__(self, job_id, workdir, mode="locked", gates_enabled=True,
+-                 speed_tier="quality"):
++                 speed_tier="quality", plan_enabled=True):
+         # Owner seq1508: gates always on, no switch (page/env/
+         # param all ignored); they only flag needs_review and
+         # never block zip download (Pickle seq1509).
+@@ -544,6 +811,14 @@
+         # is the default; 最快档 fast (CF-first) is opt-in.
+         self.speed_tier = speed_tier if speed_tier in (
+             "quality", "fast") else "quality"
++        # .23 scene planner (owner 2026-12-26): judge indoor/
++        # outdoor + add/remove fit before generating; UI toggle
++        # or PHOTO_FIVE_PLAN=off returns to fixed variants.
++        self.plan_enabled = bool(plan_enabled) and os.environ.get(
++            "PHOTO_FIVE_PLAN", "on").strip().lower() not in (
++            "off", "0", "none")
++        self._plan = None
++        self._plan_done = threading.Event()
+         os.makedirs(workdir, exist_ok=True)
+         self.lock = threading.Lock()
+         # Per-slot single-flight (Cue seq1367): a second redraw of a
+@@ -598,6 +873,8 @@
+                      "fallback_providers": [],
+                      "pipeline": "fusion-" + self.mode,
+                      "speed_tier": self.speed_tier,
++                     "plan": {"status": ("pending" if self.plan_enabled
++                                         else "off")},
+                      "gates_enabled": self.gates_enabled,
+                      # seq1452/1457 P0: slot status alone is NOT
+                      # "gates done" -- a poller snapshot taken
+@@ -929,8 +1206,57 @@
+ 
+     def _prompt(self, shot):
+         note = _scene.prompt_note(self.meta.get("scene_checklist") or {})
++        plan = getattr(self, "_plan", None)
++        if plan:
++            if plan["env"] == "indoor":
++                common = ((_INDOOR_COMMON_LOCKED + _v3.HARD_RULES
++                           + _v3.LOCKED_RULES)
++                          if self.mode == "locked" else
++                          (_INDOOR_COMMON_MULTI + _v3.HARD_RULES))
++            else:
++                common = _v3.KEEP if self.mode == "locked" else _v4.COMMON
++            block = (" SCENE PLAN (judged from this base: "
++                     f"{plan['env']}, {plan['scene']}, light "
++                     f"{plan['light']}): add only what fits "
++                     f"({'; '.join(plan['add_ok']) or 'nothing forced'}); "
++                     "remove only "
++                     f"({'; '.join(plan['remove_ok']) or 'original people/animals/clutter'}); "
++                     "never "
++                     f"({'; '.join(plan['forbid']) or 'invent structures/signs'}); "
++                     "main subject, structure and sign text untouched; "
++                     "do not add or remove anything else on a whim.")
++            return common + shot + block + note
+         return (_v3.KEEP if self.mode == "locked" else _v4.COMMON) + shot + note
+ 
++    def _plan_worker(self):
++        t0 = time.monotonic()
++        try:
++            plan = _plan_scene(self.base)
++        except Exception:
++            plan = None
++        ms = int((time.monotonic() - t0) * 1000)
++        if plan:
++            self._plan = plan
++            self.meta["plan"] = {
++                "status": "ok", "ms": ms,
++                "model": plan.get("model"),
++                "endpoint": plan.get("endpoint"),
++                "env": plan["env"], "scene": plan["scene"],
++                "light": plan["light"],
++                "elements": plan["elements"],
++                "add_ok": plan["add_ok"],
++                "remove_ok": plan["remove_ok"],
++                "forbid": plan["forbid"],
++                "slots": plan["slots"]}
++            for i, txt in enumerate(plan["slots"]):
++                self.meta["slots"][i]["plan_shot"] = txt
++        else:
++            self.meta["plan"] = {
++                "status": "fallback", "ms": ms,
++                "note": "规划超时/失败，退回规定五变体"}
++        self._plan_done.set()
++        self._persist_meta()
++
+     def _locked_weather(self, shot):
+         """Whole-frame weather+people edit; internal locked-band diff."""
+         import numpy as _np
+@@ -1182,6 +1508,9 @@
+                 slot["stage"] = "已取消"
+             return
+         name, shot = self.shots[i]
++        if getattr(self, "_plan", None):
++            shot = self._plan["slots"][i]
++            name = name + "+plan"
+         slot = self.meta["slots"][i]
+         _vlabel, _vsuffix = REDRAW_VARIANTS[slot.get("variant_idx", 0) % len(REDRAW_VARIANTS)]
+         slot["variant_label"] = _vlabel
+@@ -1648,10 +1977,22 @@
+         # even when slots needed no redraw; clean verdict still
+         # propagates needs_review before gates complete.
+         threading.Thread(target=_AG.warm_endpoint, daemon=True).start()
+-        self._slots_started = True
+         _clean_th = threading.Thread(
+             target=self._clean_original_people, daemon=True)
+         _clean_th.start()
++        if self.plan_enabled and self.provider_name != "mock":
++            threading.Thread(target=self._plan_worker,
++                             daemon=True).start()
++            # Bounded wait, overlapping clean/DETR above:
++            # planner measured 2.5-3.5s; slots start with
++            # bespoke shots when it lands, fixed variants when
++            # it does not (never blocks generation).
++            self._plan_done.wait(PLAN_WAIT_S + 1)
++        elif self.plan_enabled:
++            self.meta["plan"] = {"status": "off",
++                                 "note": "mock 离线不规划"}
++            self._plan_done.set()
++        self._slots_started = True
+         with _TPE(max_workers=5) as ex:
+             futs = []
+             # No stagger: slots map slot%keys (3 keys -> 2+2+1),
+@@ -2514,12 +2855,14 @@
+             qs = parse_qs(urlparse(self.path).query)
+             mode = qs.get("mode", ["locked"])[0]
+             tier = qs.get("tier", ["quality"])[0]
++            plan = qs.get("plan", ["on"])[0]
+             if mode not in ("locked", "multi") or tier not in (
+-                    "quality", "fast"):
++                    "quality", "fast") or plan not in ("on", "off"):
+                 return self._json(
+-                    {"error": "mode/tier 不合法"}, 400)
++                    {"error": "mode/tier/plan 不合法"}, 400)
+             job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id),
+-                            mode, speed_tier=tier)
++                            mode, speed_tier=tier,
++                            plan_enabled=(plan == "on"))
+             JOBS[job_id] = job
+             try:
+                 job.prepare(raw)
+--- README.md.bak-20261226-pre-plan23	2026-12-26 06:59:07.405771674 +0000
++++ README.md	2026-12-26 07:05:21.559146110 +0000
+@@ -224,3 +224,18 @@
+ （.14 Agnes 路径 42s、.15 CF 先发 12.7s）；代价烧约三倍免费
+ Agnes 额度。每 key 并发上限 6。界面可切最快档（.15 CF 先发
+ 竞速，快但画质弱），非默认。
++
++## 场景判断规划（.23，2026-12-26 主人令）
++
++生成前先看图判断：Agnes 视觉聊天模型（agnes-3.0-flash 主、
++agnes-2.5-flash 备，模型×端点竞速，同现有 key、.cn 可达，
++实测规划 2.5–4.4s）输出结构化判断——室内/室外/半室外、
++场景、光线、现有元素、适合加、适合减（只限原人/原动物/
++原车/杂物，主体建筑家具招牌永不删）、禁止改、五槽各一句
++专属提示词（分工：人/物或空/不同人/减杂物光线/另一区人
++或物，位置互斥）。室内走室内光线（窗光/灯光/时段氛围），
++禁加天空天气、禁改窗外大景；提示词另有 scrub 兜底。规划
++与 clean/DETR 并行，槽位最多等 8s，超时/失败退回规定五
++变体不卡生成。界面显示判断摘要，可关开关退回规定模式
++（PHOTO_FIVE_PLAN=off 亦可）。底线规则不变：锁构图、去原
++人、无正脸、手机感、东亚穿搭、正脸闸常开。
+--- VERSION 2026.12.26.22 -> 2026.12.26.23, manifest re-signed ---
