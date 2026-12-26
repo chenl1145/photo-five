@@ -1,0 +1,290 @@
+--- a/app.py
++++ b/app.py
+@@ -10,6 +10,7 @@
+ """
+ import copy
+ import json
++import math
+ import os
+ import re
+ import sys
+@@ -682,6 +683,18 @@
+     r"railing|steps?)\b[^,.;]*")
+ 
+ _NEG_RE = re.compile(r"(?i)\b(no|not|never|without|avoid)\b")
++_DIST_RE = re.compile(r"(?i)\b(?:far|away)\s+from\b")
++
++
++def _negated_before(s, pos):
++    """Negation/distance in the same clause before pos
++    (Pickle seq1800): 'never standing on the water' and
++    'far from the railing' are prohibitions/distance, not
++    support use. Clause-scoped so an earlier clause's 'no'
++    does not exempt a later affirmative violation."""
++    start = max(s.rfind(c, 0, pos) for c in ",.;") + 1
++    seg = s[start:pos]
++    return bool(_NEG_RE.search(seg) or _DIST_RE.search(seg))
+ _BAN_SEQ_RE = re.compile(
+     r"(?i)\b(?:sky|sunset|sunrise|golden hour|blue hour|rain|"
+     r"after-rain|wet ground|snow|clouds?|overcast|twilight|"
+@@ -928,21 +941,29 @@
+         # unless negated ("no new bridge" is an instruction).
+         invented = False
+         m = _INVENT_STRUCT_RE.search(s)
+-        if m and not _NEG_RE.search(s[:m.start()]):
++        if m and not _negated_before(s, m.start()):
+             invented = True
+         # Structure used as support but absent from zones
+         # (e.g. "walking down the stairs", no stairs zone).
++        # Match positions, not str.index (Pickle seq1800:
++        # index('ramp') hits inside 'cramped'); negation and
++        # distance phrases exempt ('far from the railing').
+         if not invented and person:
+             for w in ("stairs", "staircase", "bridge", "platform",
+                       "railing", "ramp", "balcony"):
+-                if re.search(r"(?i)\b" + w + r"\b", s) and \
+-                        w not in zone_surfaces and \
+-                        not _NEG_RE.search(s[:s.lower().index(w)]):
++                if w in zone_surfaces:
++                    continue
++                if any(not _negated_before(s, mm.start())
++                       for mm in re.finditer(
++                           r"(?i)\b" + w + r"\b", s)):
+                     invented = True
+                     break
++        on_forbidden = any(
++            not _negated_before(s, mm.start())
++            for mm in _PERSON_ON_FORBIDDEN_RE.finditer(s))
+         bad = (
+             invented
+-            or bool(_PERSON_ON_FORBIDDEN_RE.search(s))
++            or on_forbidden
+             or (person and zone is None)
+             or (person and action not in (zone or {}).get(
+                 "actions", []))
+@@ -1162,7 +1183,11 @@
+         if result not in ("pass", "fail", "na", "uncertain"):
+             return None
+         try:
+-            conf = max(0.0, min(float(c.get("confidence", 0)), 1.0))
++            conf = float(c.get("confidence", 0))
++            if isinstance(c.get("confidence"), bool) or \
++                    not math.isfinite(conf):
++                conf = 0.0  # inf/nan never high-confidence
++            conf = max(0.0, min(conf, 1.0))
+         except Exception:
+             conf = 0.0
+         evidence = str(c.get("evidence", ""))[:60]
+@@ -1827,9 +1852,14 @@
+                        else 1)
+             if not bases:
+                 return {"unverified": "no review endpoint"}
+-            if not _REVIEW_SEM.acquire(
+-                    timeout=REVIEW_WAIT_S):
+-                return {"unverified": "review queue timeout"}
++            # Poll cancel while queued (Pickle seq1800): a
++            # cancelled job must not wait out the full 10s.
++            _sem_deadline = time.monotonic() + REVIEW_WAIT_S
++            while not _REVIEW_SEM.acquire(timeout=0.2):
++                if self.cancel_event.is_set():
++                    return {"unverified": "review cancelled"}
++                if time.monotonic() >= _sem_deadline:
++                    return {"unverified": "review queue timeout"}
+             try:
+                 left = REVIEW_WAIT_S - (time.monotonic() - t0)
+                 if left <= 1:
+@@ -2334,6 +2364,12 @@
+                                 "skipped_mock") else "unverified")
+                         slot["visual_gate_detail"] = {
+                             "unverified": _verdict["unverified"]}
++                        # Pickle seq1800 must-fix: a prior hard
++                        # fail redrawn into an unverified review
++                        # must not wash out to silent done.
++                        if slot.get("visual_history"):
++                            slot["gate_fails"].append(
++                                "visual_retry_unverified")
+                     else:
+                         _visual_hard = _verdict["hard_fails"]
+                         slot["visual_gate"] = (
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-2026.12.26.25
++2026.12.26.26
+--- a/test_v26.py
++++ b/test_v26.py
+@@ -0,0 +1,174 @@
++#!/usr/bin/env python3
++""".26 Pickle seq1800 four fixes regression.
++Run: .venv/bin/python test_v26.py ; exit 0 = all pass."""
++import math
++import os
++import sys
++import tempfile
++import threading
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++os.environ["PHOTO_FIVE_PROVIDER"] = "mock"
++import app  # noqa: E402
++from PIL import Image  # noqa: E402
++
++fails = []
++
++
++def check(cond, label):
++    print(("PASS " if cond else "FAIL ") + label)
++    if not cond:
++        fails.append(label)
++
++
++def plan(slots, placements, zones, elements, env="outdoor"):
++    return {"env": env, "scene": "测试", "light": "午后",
++            "elements": elements, "stand_zones": zones,
++            "forbid_zones": [], "add_ok": [], "remove_ok": [],
++            "forbid": [], "placements": placements,
++            "slots": slots}
++
++
++NO = {"person": False, "count": 0, "zone": None, "action": "none"}
++LIGHT5 = [
++    "Soft morning light over the pond, NO people in this shot, "
++    "lotus flowers and leaves exactly as in the reference.",
++    "Bright midday light, NO people in this shot, a dragonfly "
++    "above the lotus leaves, water reflections untouched.",
++    "Warm afternoon light, NO people in this shot, gentle "
++    "ripples, lotus composition exactly preserved.",
++    "Overcast soft light, NO people in this shot, nothing "
++    "added, cleaner frame with clutter removed.",
++    "Dim evening light, NO people in this shot, calm pond "
++    "atmosphere, no new structures invented anywhere.",
++]
++BRIDGE = [{"id": "z1", "element": "石桥",
++           "surface_type": "bridge_deck",
++           "surface": "the existing stone bridge deck",
++           "position": "center-mid", "actions": ["walk", "stand"],
++           "capacity": 2, "scale": "15-25%"}]
++WALK = [{"person": True, "count": 1, "zone": "z1",
++         "action": "walk"}] + [dict(NO) for _ in range(4)]
++
++# negated forbidden placement must not downgrade (seq1800)
++slots = list(LIGHT5)
++slots[0] = ("Morning light, one woman walking on the existing "
++            "stone bridge deck, never standing on the water, "
++            "side profile, pond below.")
++p = app._validate_plan(plan(slots, WALK, BRIDGE,
++                            ["石桥", "河面", "荷叶"]))
++check(p["placements"][0]["person"],
++      "never standing on water not downgraded")
++# affirmative still downgrades
++slots[0] = ("Morning light, one woman walking on the existing "
++            "stone bridge deck, then standing on the water, "
++            "side profile, pond below.")
++p = app._validate_plan(plan(slots, WALK, BRIDGE,
++                            ["石桥", "河面", "荷叶"]))
++check(not p["placements"][0]["person"],
++      "affirmative standing on water downgraded")
++
++# far from the railing: distance, not support use
++FLOOR = [{"id": "z1", "element": "大理石地面",
++          "surface_type": "floor",
++          "surface": "the existing marble floor",
++          "position": "center-mid", "actions": ["stand"],
++          "capacity": 2, "scale": "30-35%"}]
++STAND = [{"person": True, "count": 1, "zone": "z1",
++          "action": "stand"}] + [dict(NO) for _ in range(4)]
++slots = list(LIGHT5)
++slots[0] = ("Warm lobby light, one man standing on the marble "
++            "floor far from the railing, side profile view.")
++p = app._validate_plan(plan(slots, STAND, FLOOR,
++                            ["大理石地面", "栏杆"], env="indoor"))
++check(p["placements"][0]["person"],
++      "far from railing not downgraded")
++# index() mismatch: negated ramp early, affirmative ramp later
++slots[0] = ("Warm lobby light, no new ramp here, cramped "
++            "corner, one man walking down the ramp beside "
++            "the elevator, side profile.")
++p = app._validate_plan(plan(slots, STAND, FLOOR,
++                            ["大理石地面", "电梯"], env="indoor"))
++check(not p["placements"][0]["person"],
++      "later affirmative ramp downgraded (no index mismatch)")
++
++# conf isfinite: inf/nan fail -> uncertain, never hard
++def verdict(result, conf):
++    return {"checks": {k: {"result": result if k == "water"
++                           else "pass", "confidence": conf,
++                           "evidence": "证据"}
++                       for k in app._REVIEW_CHECKS}}
++
++
++for bad_conf in (math.inf, math.nan, True):
++    v = app._validate_review(verdict("fail", bad_conf))
++    check(not v["hard_fails"] and v["uncertain"],
++          f"conf {bad_conf!r} fail -> uncertain")
++
++# hard fail -> redraw -> unverified: needs_review, not silent done
++def run_job(review_fn):
++    job = app.FusionJob("v26r", tempfile.mkdtemp(), "locked")
++    job.base = Image.open(
++        "test-output/plan23/indoor_base.jpg").convert("RGB")
++    job.orig = job.base
++    app.REVIEW_FN = review_fn
++    try:
++        job._run_slot_locked(0)
++    finally:
++        app.REVIEW_FN = None
++    return job.meta["slots"][0]
++
++
++calls = {"n": 0}
++
++
++def fail_then_unverified(base, out, ctx):
++    calls["n"] += 1
++    return verdict("fail", 0.9) if calls["n"] == 1 else None
++
++
++slot = run_job(fail_then_unverified)
++check(calls["n"] == 2 and slot["status"] == "needs_review"
++      and "visual_retry_unverified" in slot["gate_fails"]
++      and slot.get("visual_gate") == "unverified",
++      f"hard fail redraw unverified -> needs_review "
++      f"({slot['status']}, {slot['gate_fails']})")
++# first-round unverified still done+marked (no history)
++slot = run_job(lambda b, o, c: None)
++check(slot["status"] == "done"
++      and "visual_retry_unverified" not in slot["gate_fails"],
++      "first unverified still done marked")
++
++# semaphore wait polls cancel_event (no 10s hang)
++job = app.FusionJob("v26c", tempfile.mkdtemp(), "locked")
++job.provider_name = "agnes"
++img = Image.new("RGB", (64, 64))
++
++
++class FakeProv:
++    bases = ["https://apihub.agnes-ai.cn/v1"]
++    keys = ["k"]
++
++    def available(self):
++        return True
++
++
++old_ag = app._AG
++app._AG = lambda timeout=None: FakeProv()
++for _ in range(3):
++    app._REVIEW_SEM.acquire()
++try:
++    threading.Timer(0.5, job.cancel_event.set).start()
++    t0 = time.monotonic()
++    v = job._visual_gate(0, img, img, "shot")
++    dt = time.monotonic() - t0
++finally:
++    for _ in range(3):
++        app._REVIEW_SEM.release()
++    app._AG = old_ag
++check(v.get("unverified") == "review cancelled" and dt < 5,
++      f"semaphore cancel early wake ({dt:.1f}s)")
++
++print("FAILURES:", fails if fails else "none")
++sys.exit(1 if fails else 0)
