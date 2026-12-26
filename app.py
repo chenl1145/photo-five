@@ -137,14 +137,14 @@ async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
 function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementById('planInfo');
- if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
+ if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
  else if(_p.status==='fallback')_pi.textContent='场景判断未成（'+(_p.note||'超时')+'），已退回规定五变体';
  else if(_p.status==='off')_pi.textContent='场景判断已关，规定五变体';
  else _pi.textContent='场景判断中…';const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
  j.slots.forEach(s=>{const c=document.createElement('div');c.className='card';
   c.innerHTML='<div class=st>#'+esc(s.slot_id)+' '+esc(s.depth_layer)+' · '+esc(s.subject_type)+'/'+esc(s.pose_or_state)+' · '+esc(s.status)+
    (s.status==='running'&&s.started_at_ms?' · <span class=live data-t="'+esc(s.started_at_ms)+'">'+((Date.now()-s.started_at_ms)/1000).toFixed(1)+'s</span> · '+esc(s.stage||'生成中'):(s.elapsed_ms?' · '+(s.elapsed_ms/1000).toFixed(1)+'s':''))+(s.variant_label?' · 变体:'+esc(s.variant_label):'')+
-   (s.face_gate?' · 正脸闸:'+esc(s.face_gate):'')+
+   (s.face_gate?' · 正脸闸:'+esc(s.face_gate):'')+(s.visual_gate?' · 视觉复核:'+esc(s.visual_gate==='unverified'?'未验':s.visual_gate):'')+
    (s.outside_max_diff!==undefined?' · mask外diff:'+esc(s.outside_max_diff):'')+'</div>'+
    (['done','needs_review'].includes(s.status)?'<img title="点击放大" alt="slot'+esc(s.slot_id)+'" onerror="this.remove()" onclick="openLb('+s.slot_id+')" src="/api/jobs/'+encodeURIComponent(jobId)+'/slots/'+s.slot_id+'.jpg?v='+(s.redraw_count||0)+'-'+(s.elapsed_ms||0)+'">':'')+
    (s.gate_fails&&s.gate_fails.length?'<div class=st>闸:'+esc(s.gate_fails.join(','))+'</div>':'')+
@@ -473,9 +473,9 @@ def _human_seg_fraction(img):
 
 REDRAW_VARIANTS = [
     ("原版", ""),
-    ("换位置姿态", " REDRAW VARIANT: clearly change the added subject's position and pose/state versus a typical first attempt, different clothing/object colour, keep the same weather and all locked-scene rules."),
-    ("换远近", " REDRAW VARIANT: place the added subject noticeably nearer or farther (mid/far ground, never extreme foreground), different pose and colour, keep the same weather and all locked-scene rules."),
-    ("换细节", " REDRAW VARIANT: different subject count or object choice that still fits the scene, different pose/position/colour, keep the same weather and all locked-scene rules."),
+    ("换姿态", " REDRAW VARIANT: change pose/state/orientation and clothing/object colour versus a typical first attempt, but keep the subject on the SAME existing support surface/zone as planned; never move to another surface, water, or an invented structure; keep the same weather and all locked-scene rules."),
+    ("换远近", " REDRAW VARIANT: nearer or farther ALONG THE SAME existing support surface/zone only (mid/far ground, never extreme foreground, never onto water or an invented structure), different pose and colour, keep the same weather and all locked-scene rules."),
+    ("换细节", " REDRAW VARIANT: different subject count or object choice that still fits the scene and the SAME planned support surface/zone, different pose/colour, keep the same weather and all locked-scene rules; never invent structures."),
 ]
 
 
@@ -587,46 +587,82 @@ PLAN_FN = None  # injectable for tests: fn(img)->plan dict|None
 
 _PLAN_PROMPT = (
     "You are the scene planner for a photo-variation tool. Look at "
-    "this base photo and judge it before any edit. Reply ONLY one "
-    "JSON object, no markdown, with keys: "
+    "this base photo and judge it BEFORE any edit, in this order: "
+    "first inventory what EXISTS, then decide where a person could "
+    "physically stand/sit using only existing elements, then write "
+    "the five shots. Reply ONLY one JSON object, no markdown, keys: "
     '"env": "indoor"|"outdoor"|"semi" (semi = covered porch / '
-    "greenhouse / station canopy, sky partly visible), "
+    "greenhouse / station canopy), "
     '"scene": short Chinese scene name, '
     '"light": short Chinese current light, '
-    '"elements": up to 8 short Chinese names of what is present, '
-    '"add_ok": up to 5 things that would NATURALLY belong here '
-    "(people types, everyday items, atmosphere), Chinese, "
+    '"elements": up to 10 short Chinese names of EXISTING elements '
+    "visible in the photo (ground, bridge, bench, elevator, counter, "
+    "water, lotus leaves...), "
+    '"stand_zones": up to 4 EXISTING support zones a person can '
+    "physically use, each {\"id\":\"z1\",\"element\": Chinese name "
+    "copied EXACTLY from elements,\"surface_type\": one of "
+    "floor|sidewalk|path|bridge_deck|dock|boat_deck|"
+    "platform_existing|steps_existing|bench_seat|chair_seat|"
+    "stool_seat|sofa|elevator_cabin|elevator_front|counter_front|"
+    "window_side|flat_rock|grass|sand,\"surface\": English phrase "
+    "naming that existing surface,\"position\": frame zone like "
+    "left-mid/center-far/right-mid,\"actions\": subset of "
+    "[stand,sit,lean,walk],\"capacity\":1-4,\"scale\": person "
+    "height as percent of frame height like 15-25%}. Prefer "
+    "affordances of existing elements over open ground: sit on the "
+    "existing bench/sofa/bar stool, stand inside the existing "
+    "elevator cabin (only if doors open and interior visible) or "
+    "wait in front of the closed elevator, walk on the existing "
+    "bridge/path/sidewalk, stand by the existing window/counter. "
+    "Water, lotus leaves, tabletops, countertops, railings, roofs, "
+    "branches, signs, narrow ledges are NEVER stand_zones. If NO "
+    "existing surface can support a person (e.g. lotus pond filling "
+    "the frame, no bank/bridge/dock visible), stand_zones=[] -- "
+    "that is a correct answer, add NO people. "
+    '"forbid_zones": up to 4 {\"element\": Chinese from elements,'
+    '\"surface\": English phrase,\"reason\": short} surfaces '
+    "nobody may stand/sit on (water, lotus leaves, tabletop...), "
+    '"add_ok": up to 5 things that would NATURALLY belong here, '
+    "Chinese, "
     '"remove_ok": up to 4 things that may be removed -- ONLY '
     "original people, original animals, original vehicles, "
-    "clutter/trash/small distracting items; NEVER the main "
-    "subject, buildings, furniture, fixtures, signs or landscape, "
-    '"forbid": up to 5 edits that must NOT happen here, Chinese, '
-    '"slots": EXACTLY 5 English shot sentences, one per output '
-    "image, each 25-60 words, all five clearly different from "
-    "each other and tailored to THIS scene (not generic). "
-    "Slot rules: (a) vary light/atmosphere in a way that fits the "
-    "env -- indoor: window light, lamp warmth, time-of-day feel "
-    "through existing windows, NEVER sky, weather, rain, sunset "
-    "sky or outdoor scenery; outdoor: weather/sky may vary; "
-    "semi: keep the cover structure, light through it may vary. "
-    "(b) MANDATORY stagger unless the base is a tiny close-up "
-    "with no room for a person: slot1 = ONE person who fits this "
-    "place (indoor: seated/standing naturally, e.g. at a table or "
-    "counter; outdoor: walking/standing mid-far), slot2 = item-"
-    "only or nothing added, slot3 = DIFFERENT people (pair/group/"
-    "parent-child if it fits) in a different zone, slot4 = "
-    "nothing added, clutter/originals removed, light only, "
-    "slot5 = person or item in yet another zone with the most "
-    "different light. People East Asian, everyday Chinese "
-    "clothing, back/side profile, no clear front face, never "
-    "extreme foreground, mutually exclusive positions. Small "
-    "tabletop items alone do NOT differentiate a slot -- light "
-    "step plus subject/zone must read at thumbnail size. "
-    "(c) Add or remove "
-    "ONLY what fits; never invent structures, signs, windows or "
-    "furniture; keep sign text and main subject untouched. "
-    "(d) Each sentence names its light, its add/remove choice "
-    "and its position zone, so the five differ at thumbnail size."
+    "clutter/trash; NEVER main subject, buildings, furniture, "
+    "fixtures, signs, landscape or any stand_zone element, "
+    '"forbid": up to 5 edits that must NOT happen, Chinese, '
+    '"placements": EXACTLY 5, one per slot: {\"person\":bool,'
+    '\"count\":int,\"zone\": stand_zone id or null,\"action\": '
+    "stand|sit|lean|walk|none}. Person slots MUST reference a "
+    "stand_zone and an action that zone allows, count within its "
+    "capacity; different person slots use different (zone,action) "
+    "when possible, at most 2 person slots if only one zone. "
+    '"slots": EXACTLY 5 English shot sentences, 25-60 words, all '
+    "clearly different, tailored to THIS scene. Each sentence "
+    "names its light, add/remove choice, and for person slots the "
+    "existing element + action (e.g. sitting on the existing "
+    "bench). HARD RULES: (1) A person may only stand/sit/lean/walk "
+    "on an EXISTING visible element listed in stand_zones, feet/"
+    "body fully supported with contact shadow, correct perspective "
+    "scale, mid/far ground. (2) NEVER invent stairs, a bridge, "
+    "platform, deck, doorway, window, road, path, railing, steps "
+    "or any architectural structure to create a place to stand -- "
+    "beside an elevator with no stairs in the photo, a person "
+    "stands in/on the existing elevator or on the existing floor, "
+    "never on invented stairs. (3) NEVER place a person on water, "
+    "lotus leaves, tabletops, railings, roofs or ledges. "
+    "(4) Stagger only if stand_zones is non-empty: slot1 one "
+    "person using an existing element, slot2 item-only or empty, "
+    "slot3 different people/element, slot4 nothing added light "
+    "only, slot5 person or item in another zone, most different "
+    "light. If stand_zones=[], ALL five slots person=false, each "
+    "sentence says NO people in this shot, differentiate by light "
+    "steps and small items on existing surfaces only. "
+    "(5) Light fits env -- indoor: window light, lamp warmth, "
+    "NEVER sky/weather/rain/sunset sky/outdoor scenery; outdoor: "
+    "weather/sky may vary; semi: keep cover, light through it "
+    "varies. People East Asian, everyday Chinese clothing, back/"
+    "side profile, no clear front face. Add/remove ONLY what "
+    "fits; never invent structures, signs, windows or furniture; "
+    "sign text and main subject untouched."
 )
 
 # Outdoor-weather words that must never reach an indoor slot
@@ -737,9 +773,80 @@ def _plan_clean_list(v, cap, ban=()):
     return out
 
 
+_STAND_TYPES = {
+    "floor", "sidewalk", "path", "bridge_deck", "dock",
+    "boat_deck", "platform_existing", "steps_existing",
+    "bench_seat", "chair_seat", "stool_seat", "sofa",
+    "elevator_cabin", "elevator_front", "counter_front",
+    "window_side", "flat_rock", "grass", "sand"}
+_STAND_ACTIONS = {"stand", "sit", "lean", "walk"}
+# Person placed on a non-support surface (.25 owner: lotus pond
+# person standing on the river). Negated mentions are kept.
+_PERSON_ON_FORBIDDEN_RE = re.compile(
+    r"(?i)\b(?:stand\w*|sit\w*|walk\w*|step\w*|balanc\w*)\b"
+    r"[^,.;]*?\b(?:on|in|across|over)\s+(?:the\s+|a\s+)?"
+    r"(?:water|river|lake|pond|lotus leaves?|lily pads?|"
+    r"railing|tabletop|countertop|roof|branch|ledge|"
+    r"windowsill|shelf|car roof)\b")
+# Invented architecture to stand on (.25 owner: staircase built
+# beside an elevator). Existing structure named in a stand_zone
+# is fine; inventing verbs or structure absent from zones is not.
+_STRUCT_WORDS = (
+    "staircase|stairs|stairway|bridge|platform|deck|doorway|"
+    "window|road|path|railing|steps|ramp|walkway|balcony")
+_INVENT_STRUCT_RE = re.compile(
+    r"(?i)\b(?:add\w*|build\w*|built|new|creat\w*|install\w*|"
+    r"construct\w*)\b[^,.;]*?\b(?:" + _STRUCT_WORDS + r")\b")
+_PERSON_WORD_RE = re.compile(
+    r"(?i)\b(?:person|people|man|woman|men|women|visitor|"
+    r"visitors|couple|child|parent|girl|boy|tourist|passerby)\b")
+_NEG_PERSON_RE = re.compile(
+    r"(?i)\b(?:no|without|remove original|removing original)"
+    r"\b[^,.;]*?\b(?:person|people|man|woman|men|women|visitor|"
+    r"visitors|couple|child|parent|girl|boy|tourist|passerby)\b")
+_FORBID_FIXED = "不新增建筑结构（楼梯/桥/平台/门窗/道路/栏杆/台阶）"
+_SAFE_LIGHTS = [
+    "Soft morning light, NO people in this shot, main subject "
+    "and every existing element untouched, calm and clean.",
+    "Bright midday light, NO people in this shot, one small "
+    "everyday item resting on an existing surface only.",
+    "Warm late-afternoon light, NO people in this shot, "
+    "clutter removed, existing structures exactly as-is.",
+    "Overcast soft light, NO people in this shot, nothing "
+    "added, cleaner frame, main subject untouched.",
+    "Dim evening light, NO people in this shot, gentle "
+    "atmosphere, no new structures or scenery invented.",
+]
+_SAFE_LIGHTS_INDOOR = [
+    "Soft window daylight, NO people in this shot, interior "
+    "exactly as-is, room and layout unchanged.",
+    "Warm lamp light, NO people in this shot, one small item "
+    "on an existing table surface, room untouched.",
+    "Bright morning interior light, NO people in this shot, "
+    "clutter removed, furniture and signs untouched.",
+    "Dim closing-time lamp warmth, NO people in this shot, "
+    "calm empty room, no outdoor scenery invented.",
+    "Even neutral interior light, NO people in this shot, "
+    "nothing added, existing windows and layout unchanged.",
+]
+
+
+def _clamp_scale(v):
+    m = re.findall(r"\d+", str(v or ""))
+    if not m:
+        return "15-25%"
+    lo = max(5, min(int(m[0]), 35))
+    hi = max(lo, min(int(m[-1]), 35))
+    return f"{lo}-{hi}%"
+
+
 def _validate_plan(raw):
-    """Structured judgement or None. Anything malformed -> None
-    (caller falls back to fixed variants; never half-plan)."""
+    """Structured judgement or None (.25 physical placement).
+    Structural damage -> None (race backup may win); a single
+    slot's semantic violation is downgraded to a safe no-people
+    template, never whole-plan fallback -- fixed variants force
+    people in and are worse (owner: person on river surface,
+    invented staircase beside elevator)."""
     if not isinstance(raw, dict):
         return None
     env = str(raw.get("env", "")).strip().lower()
@@ -748,26 +855,160 @@ def _validate_plan(raw):
     slots = raw.get("slots")
     if not isinstance(slots, list) or len(slots) != 5:
         return None
-    clean_slots = []
-    for s in slots:
-        s = " ".join(str(s).split())[:420]
+    if not isinstance(raw.get("stand_zones"), list) or \
+            not isinstance(raw.get("placements"), list) or \
+            len(raw.get("placements") or []) != 5:
+        return None  # old schema: let backup model win
+    elements = _plan_clean_list(raw.get("elements"), 10)
+    forbid_zones = []
+    for f in (raw.get("forbid_zones") or [])[:4]:
+        if isinstance(f, dict) and str(f.get("surface", "")).strip():
+            forbid_zones.append({
+                "element": str(f.get("element", ""))[:40],
+                "surface": " ".join(str(f["surface"]).split())[:80],
+                "reason": str(f.get("reason", ""))[:40]})
+    forbid_elements = {f["element"] for f in forbid_zones}
+    zones = {}
+    for z in (raw.get("stand_zones") or [])[:4]:
+        if not isinstance(z, dict):
+            continue
+        element = str(z.get("element", "")).strip()[:40]
+        stype = str(z.get("surface_type", "")).strip().lower()
+        # Zone must be an EXISTING element, not invented, not a
+        # banned surface type, not also a forbid zone.
+        if (not element or element not in elements
+                or stype not in _STAND_TYPES
+                or element in forbid_elements
+                or "新增" in element or "新建" in element):
+            continue
+        actions = [a for a in (z.get("actions") or [])
+                   if a in _STAND_ACTIONS] or ["stand"]
+        try:
+            capacity = max(1, min(int(z.get("capacity", 1)), 4))
+        except Exception:
+            capacity = 1
+        zid = str(z.get("id") or f"z{len(zones) + 1}")[:12]
+        if zid in zones:
+            zid = f"z{len(zones) + 1}"
+        zones[zid] = {
+            "id": zid, "element": element, "surface_type": stype,
+            "surface": " ".join(str(z.get("surface") or element)
+                                .split())[:90],
+            "position": " ".join(str(z.get("position") or "mid")
+                                 .split())[:30],
+            "actions": actions, "capacity": capacity,
+            "scale": _clamp_scale(z.get("scale"))}
+    forbid = []
+    for x in [_FORBID_FIXED] + _plan_clean_list(raw.get("forbid"), 6):
+        if x not in forbid:
+            forbid.append(x)
+    forbid = forbid[:6]
+    forbid_surfaces = [f["surface"] for f in forbid_zones]
+    zone_surfaces = " ".join(z["surface"].lower()
+                             for z in zones.values())
+    clean_slots, placements, seen_za = [], [], set()
+    person_slots = 0
+    for i, (s_raw, p_raw) in enumerate(
+            zip(slots, raw["placements"])):
+        s = " ".join(str(s_raw).split())[:420]
         if len(s) < 30:
             return None
         if env == "indoor":
             s = _scrub_indoor(s)
         s = _scrub_remove(s)
-        clean_slots.append(s)
+        p = p_raw if isinstance(p_raw, dict) else {}
+        person = p.get("person") is True
+        zone = zones.get(str(p.get("zone") or ""))
+        action = str(p.get("action") or "none").lower()
+        try:
+            count = int(p.get("count", 1 if person else 0))
+        except Exception:
+            count = 1 if person else 0
+        # Invented structure: inventing verb + structure word,
+        # unless negated ("no new bridge" is an instruction).
+        invented = False
+        m = _INVENT_STRUCT_RE.search(s)
+        if m and not _NEG_RE.search(s[:m.start()]):
+            invented = True
+        # Structure used as support but absent from zones
+        # (e.g. "walking down the stairs", no stairs zone).
+        if not invented and person:
+            for w in ("stairs", "staircase", "bridge", "platform",
+                      "railing", "ramp", "balcony"):
+                if re.search(r"(?i)\b" + w + r"\b", s) and \
+                        w not in zone_surfaces and \
+                        not _NEG_RE.search(s[:s.lower().index(w)]):
+                    invented = True
+                    break
+        bad = (
+            invented
+            or bool(_PERSON_ON_FORBIDDEN_RE.search(s))
+            or (person and zone is None)
+            or (person and action not in (zone or {}).get(
+                "actions", []))
+            or (person and count > (zone or {}).get(
+                "capacity", 0))
+            or (person and count < 1)
+            or (not person and _PERSON_WORD_RE.search(s)
+                and not _NEG_PERSON_RE.search(s))
+            or (person and len(zones) == 1 and person_slots >= 2)
+            or (person and (zone["id"], action) in seen_za
+                and len(seen_za) < len(zones))
+        )
+        if bad:
+            s = (_SAFE_LIGHTS_INDOOR if env == "indoor"
+                 else _SAFE_LIGHTS)[i]
+            person, zone, action, count = False, None, "none", 0
+        if person:
+            person_slots += 1
+            seen_za.add((zone["id"], action))
+            if not _PERSON_WORD_RE.search(s):
+                s += (f" One person {action}s on {zone['surface']}, "
+                      "back or side profile, no clear front face.")
+            verb = {"stand": "stands on", "sit": "sits on",
+                    "lean": "leans by", "walk": "walks on"}[action]
+            lock = (
+                f" Placement lock: the person {verb} "
+                f"{zone['surface']} ({zone['position']}, "
+                f"{zone['scale']} of frame height), fully "
+                "supported with contact shadow")
+            if forbid_surfaces:
+                lock += ("; never on " + " or ".join(forbid_surfaces))
+            lock += ("; never invent stairs/bridge/platform/"
+                     "doorway/window/road/railing/steps to stand on.")
+            placements.append({
+                "person": True, "count": count, "zone": zone["id"],
+                "action": action, "surface": zone["surface"],
+                "position": zone["position"],
+                "scale": zone["scale"]})
+        else:
+            lock = " Placement lock: NO people in this shot"
+            if forbid_surfaces:
+                lock += ("; never place anything on "
+                         + " or ".join(forbid_surfaces))
+            lock += ("; never invent stairs/bridge/platform/"
+                     "doorway/window/road/railing/steps.")
+            placements.append({
+                "person": False, "count": 0, "zone": None,
+                "action": "none", "surface": None,
+                "position": None, "scale": None})
+        clean_slots.append(s + lock)
     if len(set(clean_slots)) < 5:
         return None
     return {
         "env": env,
         "scene": str(raw.get("scene", ""))[:40],
         "light": str(raw.get("light", ""))[:40],
-        "elements": _plan_clean_list(raw.get("elements"), 8),
+        "elements": elements,
+        "stand_zones": list(zones.values()),
+        "forbid_zones": forbid_zones,
+        "placements": placements,
         "add_ok": _plan_clean_list(raw.get("add_ok"), 5),
-        "remove_ok": _plan_clean_list(raw.get("remove_ok"), 4,
-                                      ban=_REMOVE_BAN),
-        "forbid": _plan_clean_list(raw.get("forbid"), 5),
+        "remove_ok": _plan_clean_list(
+            raw.get("remove_ok"), 4,
+            ban=_REMOVE_BAN + tuple(
+                z["element"] for z in zones.values())),
+        "forbid": forbid,
         "slots": clean_slots,
     }
 
@@ -788,34 +1029,171 @@ def _plan_parse_text(txt):
     return None
 
 
-def _plan_call(img, model, key, base, timeout):
+def _vision_chat(imgs, prompt, model, key, base, timeout,
+                 max_tokens=1800, temperature=0.6, max_side=768):
+    """One Agnes chat-vision call, 1..n images. Returns text.
+    Shared by planner (.23) and visual review gate (.25)."""
     import base64 as _b64
     import urllib.request as _ur
     from providers import _urlopen as _p_urlopen
-    small = img.convert("RGB").copy()
-    small.thumbnail((768, 768))
-    buf = _io.BytesIO()
-    small.save(buf, "JPEG", quality=80)
-    uri = ("data:image/jpeg;base64,"
-           + _b64.b64encode(buf.getvalue()).decode())
+    content = [{"type": "text", "text": prompt}]
+    for img in imgs:
+        small = img.convert("RGB").copy()
+        small.thumbnail((max_side, max_side))
+        buf = _io.BytesIO()
+        small.save(buf, "JPEG", quality=80)
+        uri = ("data:image/jpeg;base64,"
+               + _b64.b64encode(buf.getvalue()).decode())
+        content.append({"type": "image_url",
+                        "image_url": {"url": uri}})
     body = json.dumps({
-        "model": model, "max_tokens": 1100, "temperature": 0.8,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": _PLAN_PROMPT},
-            {"type": "image_url",
-             "image_url": {"url": uri}}]}]}).encode()
+        "model": model, "max_tokens": max_tokens,
+        "temperature": temperature,
+        "messages": [{"role": "user", "content": content}]}).encode()
     req = _ur.Request(
         base.rstrip("/") + "/chat/completions", data=body,
         headers={"Authorization": "Bearer " + key,
                  "Content-Type": "application/json"})
     with _p_urlopen(req, timeout) as resp:
         d = json.loads(resp.read(2_000_000))
-    plan = _plan_parse_text(
-        d["choices"][0]["message"]["content"])
+    return d["choices"][0]["message"]["content"]
+
+
+def _plan_call(img, model, key, base, timeout):
+    plan = _plan_parse_text(_vision_chat(
+        [img], _PLAN_PROMPT, model, key, base, timeout,
+        max_tokens=1800, temperature=0.6))
     if plan is not None:
         plan["model"] = model
         plan["endpoint"] = urlparse(base).hostname
     return plan
+
+
+# --- visual review gate (.25, owner 2026-12-26: person standing
+# on river surface; invented staircase beside elevator). After
+# generation, a vision model compares base vs output: support,
+# water, scale, indoor sky, invented structure. Hard fail ->
+# one auto redraw with a fix sentence; still bad -> needs_review.
+# Timeout/error -> unverified, shown in UI, never silent, never
+# blocks the group (fail-open by spec, unlike face gate).
+REVIEW_WAIT_S = float(os.environ.get("PHOTO_FIVE_REVIEW_WAIT_S", "10"))
+REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
+_REVIEW_SEM = threading.BoundedSemaphore(3)
+_REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
+                  "new_structure")
+_REVIEW_FIX = {
+    "visual_support": "REDRAW FIX: place the subject only on an "
+    "existing solid surface from the reference (existing floor, "
+    "pavement, path, bench, bridge or elevator), feet/body fully "
+    "supported with contact shadow, different zone than before.",
+    "visual_water": "REDRAW FIX: nobody on the water surface or "
+    "lotus leaves; place the subject on the existing bank, dock, "
+    "bridge or path visible in the reference, or add no person.",
+    "visual_scale": "REDRAW FIX: subject in mid/far ground at "
+    "correct perspective scale versus doors/benches/railings, "
+    "never extreme foreground, never giant or tiny.",
+    "visual_indoor_sky": "REDRAW FIX: indoor scene, remove any "
+    "sky/weather/outdoor scenery; vary only window daylight and "
+    "lamp warmth through existing windows.",
+    "visual_new_structure": "REDRAW FIX: do NOT invent stairs, "
+    "bridge, platform, door, window, road or railing; use only "
+    "structures and surfaces already in the reference (existing "
+    "floor, pavement, bench, bridge, elevator), different zone.",
+}
+_REVIEW_PROMPT = (
+    "You are a strict photo-edit inspector. Image 1 is the "
+    "REFERENCE base photo. Image 2 is an edited version of it "
+    "(mode={mode}: locked=same camera/geometry; multi=same place "
+    "re-rendered from another viewpoint). Scene env judged "
+    "earlier: {env}. This slot intended: {hint}. Judge ONLY "
+    "these five checks on image 2, comparing with image 1: "
+    "1. support: every added person/item rests on a real surface "
+    "with full contact and contact shadow. FAIL if floating, "
+    "hovering, straddling a pipe/rim/ledge/railing, or pasted-on. "
+    "Using EXISTING elements is CORRECT and must pass: person "
+    "inside the existing elevator, sitting on the existing "
+    "bench/chair, walking on the existing bridge/path, standing "
+    "by the existing window/counter, on existing floor/pavement. "
+    "2. water: FAIL if a person/item stands or sits ON a water "
+    "surface or lotus leaves with nothing under them. Pass if "
+    "swimming/wading, or on an existing boat/dock/bridge/stepping "
+    "stones visible in image 1. A reflection is not support. "
+    "3. scale: FAIL if a person/item is clearly giant or tiny "
+    "versus doors, benches, railings, or extreme foreground "
+    "breaking perspective. "
+    "4. indoor_sky: only if indoor (env=indoor, or clearly "
+    "indoor when unknown): FAIL if sky, sunset, rain, weather "
+    "or outdoor scenery was added, or a new window/opening "
+    "appeared. Light through EXISTING windows and lamp warmth "
+    "pass. Outdoor/semi: result na. "
+    "5. new_structure: FAIL if image 2 contains a building "
+    "structure absent from image 1: stairs, bridge, platform, "
+    "ramp, door, window, road, railing, wall -- even if a person "
+    "stands on it plausibly. Example fail: a new staircase built "
+    "beside an elevator to stand a person on. Allowed: people, "
+    "small movable items, light/weather (outdoor), removal of "
+    "original people/clutter. In multi mode, if another "
+    "viewpoint could plausibly reveal it, use uncertain. "
+    "No person/item added: support/water/scale = na; still "
+    "check 4 and 5. Only clear violations are fail; if unsure "
+    "use uncertain, do not guess. Reply ONLY one JSON object: "
+    '{{"env_seen":"indoor|outdoor|semi|unknown","people":0,'
+    '"checks":{{"support":{{"result":"pass|fail|na|uncertain",'
+    '"confidence":0.0,"evidence":"short Chinese"}},'
+    '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
+    '"new_structure":{{...}}}}}}'
+)
+
+
+def _validate_review(raw):
+    """Verdict dict or None. Server derives hard fails; model
+    self-reported totals are never trusted."""
+    if not isinstance(raw, dict):
+        return None
+    checks = raw.get("checks")
+    if not isinstance(checks, dict):
+        return None
+    out, hard, uncertain = {}, [], []
+    for name in _REVIEW_CHECKS:
+        c = checks.get(name)
+        if not isinstance(c, dict):
+            return None
+        result = str(c.get("result", "")).lower()
+        if result not in ("pass", "fail", "na", "uncertain"):
+            return None
+        try:
+            conf = max(0.0, min(float(c.get("confidence", 0)), 1.0))
+        except Exception:
+            conf = 0.0
+        evidence = str(c.get("evidence", ""))[:60]
+        if result == "fail" and (conf < 0.65 or not evidence):
+            result = "uncertain"
+        out[name] = {"result": result, "confidence": conf,
+                     "evidence": evidence}
+        if result == "fail":
+            hard.append("visual_" + name)
+        elif result == "uncertain":
+            uncertain.append("visual_uncertain_" + name)
+    return {"checks": out, "hard_fails": hard,
+            "uncertain": uncertain,
+            "env_seen": str(raw.get("env_seen", ""))[:12],
+            "people": raw.get("people")}
+
+
+def _review_parse_text(txt):
+    txt = (txt or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
+    try:
+        return _validate_review(json.loads(txt))
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                return _validate_review(json.loads(m.group(0)))
+            except Exception:
+                return None
+    return None
 
 
 def _plan_scene(img, timeout=None, cancel_event=None):
@@ -1336,6 +1714,12 @@ class FusionJob:
                           (_INDOOR_COMMON_MULTI + _v3.HARD_RULES))
             else:
                 common = _v3.KEEP if self.mode == "locked" else _v4.COMMON
+            _zones = "; ".join(
+                f"{z['element']}({z['surface']}, "
+                f"{'/'.join(z['actions'])})"
+                for z in plan.get("stand_zones") or [])
+            _fz = "; ".join(f["surface"] for f in
+                            plan.get("forbid_zones") or [])
             block = (" SCENE PLAN (judged from this base: "
                      f"{plan['env']}, {plan['scene']}, light "
                      f"{plan['light']}): add only what fits "
@@ -1344,10 +1728,28 @@ class FusionJob:
                      f"({'; '.join(plan['remove_ok']) or 'original people/animals/clutter'}); "
                      "never "
                      f"({'; '.join(plan['forbid']) or 'invent structures/signs'}); "
-                     "main subject, structure and sign text untouched; "
-                     "do not add or remove anything else on a whim.")
+                     "people may ONLY use these existing support "
+                     f"zones: {_zones or 'NONE -- add no people at all'}; "
+                     f"forbidden surfaces: {_fz or 'water/tabletops/railings/roofs'}; "
+                     "never add architectural structures (stairs/"
+                     "bridge/platform/doors/windows/roads/railings/"
+                     "steps) that are not in the base photo; use "
+                     "existing elements (elevator, bench, bridge, "
+                     "window, counter) as they are; main subject, "
+                     "structure and sign text untouched; do not add "
+                     "or remove anything else on a whim.")
             return common + shot + block + note
-        return (_v3.KEEP if self.mode == "locked" else _v4.COMMON) + shot + note
+        return ((_v3.KEEP if self.mode == "locked" else _v4.COMMON)
+                + shot
+                + " PHYSICAL PLACEMENT: add a person only if an "
+                  "existing dry solid standing/sitting surface is "
+                  "visible (existing floor, pavement, path, bench, "
+                  "bridge, elevator); otherwise no people, item/"
+                  "light only. Never place a person on water, "
+                  "lotus leaves, tabletops, railings or roofs, and "
+                  "never invent stairs/bridge/platform/doorway/"
+                  "window/road/railing/steps to stand on."
+                + note)
 
     def _plan_worker(self):
         t0 = time.monotonic()
@@ -1377,6 +1779,9 @@ class FusionJob:
                         "add_ok": plan["add_ok"],
                         "remove_ok": plan["remove_ok"],
                         "forbid": plan["forbid"],
+                        "stand_zones": plan.get("stand_zones") or [],
+                        "forbid_zones": plan.get("forbid_zones") or [],
+                        "placements": plan.get("placements") or [],
                         "slots": plan["slots"]}
                     for i, txt in enumerate(plan["slots"]):
                         self.meta["slots"][i]["plan_shot"] = txt
@@ -1387,6 +1792,69 @@ class FusionJob:
                         "note": "规划超时/失败，退回规定五变体"}
             self._plan_done.set()
         self._persist_meta()
+
+    def _visual_gate(self, i, base_img, out_img, shot_name):
+        """(.25) Vision review vs base. Returns verdict dict
+        with hard_fails/uncertain, or {'unverified': reason}.
+        Single shot, semaphore-capped, deadline-bounded; any
+        failure is unverified (shown, not silent, not blocking)."""
+        if os.environ.get("PHOTO_FIVE_REVIEW", "on").strip(
+        ).lower() in ("off", "0", "none"):
+            return {"unverified": "review off by env"}
+        plan = getattr(self, "_plan", None) or {}
+        ctx = {"env": plan.get("env", "unknown"),
+               "mode": self.mode, "slot_id": i + 1,
+               "shot_name": shot_name}
+        t0 = time.monotonic()
+        try:
+            if REVIEW_FN is not None:
+                verdict = _validate_review(
+                    REVIEW_FN(base_img, out_img, ctx))
+                if verdict is None:
+                    return {"unverified": "review fn invalid"}
+                verdict["model"] = "mock"
+                verdict["ms"] = int((time.monotonic() - t0) * 1000)
+                return verdict
+            if self.provider_name == "mock":
+                return {"unverified": "mock offline",
+                        "skipped_mock": True}
+            prov = _AG(timeout=REVIEW_WAIT_S)
+            if not prov.available() or not PLAN_MODELS:
+                return {"unverified": "no agnes key/model"}
+            bases = [b for b in prov.bases
+                     if "workers.dev" not in b]
+            bases.sort(key=lambda b: 0 if b.endswith(".cn/v1")
+                       else 1)
+            if not bases:
+                return {"unverified": "no review endpoint"}
+            if not _REVIEW_SEM.acquire(
+                    timeout=REVIEW_WAIT_S):
+                return {"unverified": "review queue timeout"}
+            try:
+                left = REVIEW_WAIT_S - (time.monotonic() - t0)
+                if left <= 1:
+                    return {"unverified": "review budget spent"}
+                hint = (plan.get("slots") or [""] * 5)[i][:160] \
+                    if plan else shot_name
+                txt = _vision_chat(
+                    [base_img, out_img],
+                    _REVIEW_PROMPT.format(
+                        mode=self.mode, env=ctx["env"], hint=hint),
+                    PLAN_MODELS[0],
+                    prov.keys[i % len(prov.keys)], bases[0], left,
+                    max_tokens=400, temperature=0, max_side=896)
+            finally:
+                _REVIEW_SEM.release()
+            verdict = _review_parse_text(txt)
+            if verdict is None:
+                return {"unverified": "review parse failed"}
+            verdict["model"] = PLAN_MODELS[0]
+            verdict["endpoint"] = urlparse(bases[0]).hostname
+            verdict["ms"] = int((time.monotonic() - t0) * 1000)
+            return verdict
+        except Exception as e:  # noqa: BLE001
+            return {"unverified": f"{type(e).__name__}: {e}"[:160],
+                    "ms": int((time.monotonic() - t0) * 1000)}
 
     def _locked_weather(self, shot):
         """Whole-frame weather+people edit; internal locked-band diff."""
@@ -1631,7 +2099,7 @@ class FusionJob:
         finally:
             self._slot_locks[i].release()
 
-    def _run_slot_locked(self, i, _auto=0):
+    def _run_slot_locked(self, i, _auto=0, _fix=""):
         if self.cancel_event.is_set():
             slot = self.meta["slots"][i]
             if slot["status"] not in ("done", "needs_review"):
@@ -1645,7 +2113,7 @@ class FusionJob:
         slot = self.meta["slots"][i]
         _vlabel, _vsuffix = REDRAW_VARIANTS[slot.get("variant_idx", 0) % len(REDRAW_VARIANTS)]
         slot["variant_label"] = _vlabel
-        shot = shot + _vsuffix
+        shot = shot + _vsuffix + _fix
         # Start transition is atomic vs gate verdict commits
         # (Cue seq1380): either a gate round commits its verdicts
         # first and this transition then clears them, or this
@@ -1665,8 +2133,12 @@ class FusionJob:
                        "manual_checklist_status", "composition",
                        "output_size", "retry_note", "diag",
                        "attempts",
-                       "clean_base_needs_review", "_face_pre"):
+                       "clean_base_needs_review", "_face_pre",
+                       "visual_gate", "visual_gate_detail",
+                       "visual_ms"):
                 slot.pop(_k, None)
+            if _auto == 0:
+                slot.pop("visual_history", None)
             slot["status"] = "running"
             slot["stage"] = "生成中"
             slot["started_at_ms"] = int(time.time() * 1000)
@@ -1840,19 +2312,65 @@ class FusionJob:
                                 _st.st_size]}
                 except Exception:
                     slot.pop("_face_pre", None)
+                # (.25) visual review gate, in-slot parallel.
+                # Skip when this image is already doomed to the
+                # existing auto redraw (save quota + seconds).
+                _doomed = [f for f in slot["gate_fails"]
+                           if f.startswith(
+                               ("bright_green_lockback",
+                                "original_person_residual"))]
+                _visual_hard = []
+                if _doomed and _auto < 1:
+                    slot["visual_gate"] = "skipped_doomed"
+                elif not self.cancel_event.is_set():
+                    slot["stage"] = "视觉复核中"
+                    self._persist_meta()
+                    _verdict = self._visual_gate(
+                        i, _base_snap, _img, name)
+                    slot["visual_ms"] = _verdict.get("ms")
+                    if "unverified" in _verdict:
+                        slot["visual_gate"] = (
+                            "skipped_mock" if _verdict.get(
+                                "skipped_mock") else "unverified")
+                        slot["visual_gate_detail"] = {
+                            "unverified": _verdict["unverified"]}
+                    else:
+                        _visual_hard = _verdict["hard_fails"]
+                        slot["visual_gate"] = (
+                            "fail" if _visual_hard else
+                            "uncertain" if _verdict["uncertain"]
+                            else "pass")
+                        slot["visual_gate_detail"] = {
+                            "checks": _verdict["checks"],
+                            "model": _verdict.get("model"),
+                            "endpoint": _verdict.get("endpoint")}
+                        for _code in (_visual_hard
+                                      + _verdict["uncertain"]):
+                            if _code not in slot["gate_fails"]:
+                                slot["gate_fails"].append(_code)
                 if slot["gate_fails"]:
                     slot["status"] = "needs_review"
-                    # seq1491: bright-green / original-residual
-                    # fail -> auto redraw once, no manual click.
-                    _auto_fails = [f for f in slot["gate_fails"]
-                                   if f.startswith(
-                                       ("bright_green_lockback",
-                                        "original_person_residual"))]
-                    if _auto_fails and _auto < 1:
+                    # seq1491 + .25: bright-green / residual /
+                    # visual hard fail -> auto redraw once.
+                    _auto_fails = _doomed + _visual_hard
+                    if (_auto_fails and _auto < 1
+                            and not self.cancel_event.is_set()):
                         slot["auto_redraw"] = (
                             "auto redraw once: " + ",".join(_auto_fails))
+                        slot.setdefault("visual_history", []).append({
+                            "gate_fails": list(slot["gate_fails"]),
+                            "visual_gate": slot.get("visual_gate"),
+                            "visual_gate_detail": slot.get(
+                                "visual_gate_detail")})
+                        _fix = "".join(
+                            " " + _REVIEW_FIX[c]
+                            for c in _visual_hard
+                            if c in _REVIEW_FIX)
+                        if _visual_hard:
+                            self._bump_variant(i)
                         self._persist_meta()
-                        self._run_slot_locked(i, _auto + 1)
+                        self._run_slot_locked(i, _auto + 1,
+                                              _fix=_fix)
                         return
         # Cue seq1528: unverified clean base demotes this slot
         # (and any finished siblings) -- never a silent done.
@@ -2206,7 +2724,7 @@ class FusionJob:
                     "face_gate": slot.get("face_gate"),
                     "clean_base_needs_review": bool(
                         self.meta.get("clean_base_needs_review")),
-                    "thumbnail_flag": slot.get("thumbnail_flag")}
+                    "visual_gate": slot.get("visual_gate"), "thumbnail_flag": slot.get("thumbnail_flag")}
         self._persist_meta()
         return slot if slot["status"] == "done" else None
 

@@ -14,8 +14,24 @@ import app  # noqa: E402
 from PIL import Image  # noqa: E402
 INDOOR = {
     "env": "indoor", "scene": "咖啡馆室内", "light": "暖吊灯",
-    "elements": ["木桌"], "add_ok": ["咖啡杯"],
+    "elements": ["木桌", "椅子", "吧台"], "add_ok": ["咖啡杯"],
     "remove_ok": ["杂物"], "forbid": ["加天空"],
+    "stand_zones": [
+        {"id": "z1", "element": "椅子", "surface_type": "chair_seat",
+         "surface": "the existing chair", "position": "left-mid",
+         "actions": ["sit"], "capacity": 1, "scale": "20-30%"},
+        {"id": "z2", "element": "吧台", "surface_type": "counter_front",
+         "surface": "the floor in front of the existing counter",
+         "position": "right-mid", "actions": ["stand"],
+         "capacity": 2, "scale": "25-35%"}],
+    "forbid_zones": [{"element": "木桌", "surface": "the tabletop",
+                      "reason": "no standing"}],
+    "placements": [
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": True, "count": 1, "zone": "z1", "action": "sit"},
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": True, "count": 2, "zone": "z2", "action": "stand"}],
     "slots": [
         "Warm pendant light over the left table, a coffee cup "
         "and open book added on the tabletop, clutter removed.",
@@ -61,7 +77,9 @@ check(s.strip().lower().startswith("remove clutter only"),
 s = app._scrub_remove("Remove clutter and the sign, add a cup.")
 check("clutter" in s and "sign" not in s and "add a cup" in s,
       f"clutter kept sign dropped ({s!r})")
-p = app._validate_plan(dict(INDOOR, slots=[
+p = app._validate_plan(dict(INDOOR, placements=[
+    {"person": True, "count": 1, "zone": "z1", "action": "sit"}]
+    + INDOOR["placements"][1:], slots=[
     "Remove original person near the table, warm pendant "
     "light, no sky, no rain, one woman seated left profile."] +
     INDOOR["slots"][1:]))

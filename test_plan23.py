@@ -23,10 +23,26 @@ def check(cond, label):
 
 INDOOR = {
     "env": "indoor", "scene": "咖啡馆室内", "light": "暖吊灯加窗光",
-    "elements": ["木桌", "吊灯", "菜单牌"],
+    "elements": ["木桌", "吊灯", "菜单牌", "椅子", "吧台"],
     "add_ok": ["咖啡杯", "书", "绿植"],
     "remove_ok": ["杂物", "柜台", "桌椅", "原人"],
     "forbid": ["加天空", "改菜单"],
+    "stand_zones": [
+        {"id": "z1", "element": "椅子", "surface_type": "chair_seat",
+         "surface": "the existing chair", "position": "left-mid",
+         "actions": ["sit"], "capacity": 1, "scale": "20-30%"},
+        {"id": "z2", "element": "吧台", "surface_type": "counter_front",
+         "surface": "the floor in front of the existing counter",
+         "position": "right-mid", "actions": ["stand"],
+         "capacity": 2, "scale": "25-35%"}],
+    "forbid_zones": [{"element": "木桌", "surface": "the tabletop",
+                      "reason": "no standing"}],
+    "placements": [
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": True, "count": 1, "zone": "z1", "action": "sit"},
+        {"person": False, "count": 0, "zone": None, "action": "none"},
+        {"person": True, "count": 2, "zone": "z2", "action": "stand"}],
     "slots": [
         "Warm pendant light over the left table, a coffee cup "
         "and open book added on the tabletop, clutter removed.",
