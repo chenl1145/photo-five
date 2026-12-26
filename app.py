@@ -209,6 +209,44 @@ def thumbnail_pair_diffs(paths):
     return thumbnail_pair_diffs_images(images)
 
 
+def _face_gate(img):
+    """Frontal-face gate (moved module-level .15 so each slot
+    thread runs it in parallel instead of _apply_gates serially
+    over five). Frontal only: side/back/bowed allowed.
+    minNeighbors=10 calibrated 2026-12-25 (6 false-fired on
+    stone/sign, 10 -> 0); strong = survives 20 (Cue seq1404)."""
+    try:
+        import cv2
+        import numpy as _np
+    except Exception as e:  # noqa: BLE001
+        return "skipped", f"opencv unavailable: {e}"
+    try:
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades
+            + "haarcascade_frontalface_default.xml")
+        if cascade.empty():
+            return "skipped", "haar cascade failed to load"
+        # .15: detect at <=1280px (boxes only evidence here)
+        if max(img.size) > 1280:
+            _sc = 1280 / max(img.size)
+            img = img.resize((max(16, round(img.size[0] * _sc)),
+                              max(16, round(img.size[1] * _sc))),
+                             _Image.LANCZOS)
+        grey = cv2.cvtColor(_np.asarray(img), cv2.COLOR_RGB2GRAY)
+        ms = max(36, int(img.size[1] * 0.04))
+        faces = cascade.detectMultiScale(grey, 1.1, 10, minSize=(ms, ms))
+        if len(faces):
+            strong = cascade.detectMultiScale(
+                grey, 1.1, 20, minSize=(ms, ms))
+            if len(strong):
+                return "fail", ("STRONG frontal face(s): "
+                                f"{strong.tolist()}")
+            return "fail", f"frontal face(s): {faces.tolist()}"
+        return "pass", "no frontal face"
+    except Exception as e:  # noqa: BLE001
+        return "skipped", f"face detector error: {e}"
+
+
 def _cv2_available():
     try:
         import cv2  # noqa: F401
@@ -235,6 +273,11 @@ def _is_429(exc):
 # degrade to Cloudflare low-res fallback).
 AGNES_429_BACKOFF_S = float(os.environ.get(
     "PHOTO_FIVE_429_BACKOFF_S", "2"))
+# .15 fastest race stages (seconds from slot start)
+RACE_AGNES_AFTER_S = 6.0  # CF first (.15 fastest)
+RACE_AGNES_DUP_AFTER_S = 16.0
+RACE_MAX_WAIT_S = 56.0
+CLEAN_HEDGE_AFTER_S = 10.0
 
 
 # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
@@ -442,6 +485,8 @@ class FusionJob:
         self._diag_tls = threading.local()
         self.shots = shots
         self.hedge_budget = HedgeBudget(max_hedges=5)  # every slot may truncate its tail once  # per batch
+        self.clean_base_img = None
+        self._slots_started = False
 
     def _persist_meta(self):
         """Atomically persist meta.json in the job dir (seq1457
@@ -469,7 +514,9 @@ class FusionJob:
         img = _Image.open(_io.BytesIO(raw)).convert("RGB")
         img.save(os.path.join(self.dir, "orig.png"))
         w, h = img.size
-        scale = min(1.0, 2400 / max(w, h))  # keep original res (seq1112)
+        scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
+        # is 1K-capped and uploads <=1024, a 2400px working base
+        # only taxed resize/gate CPU per slot
         self.base = img.resize((int(w * scale), int(h * scale)),
                                _Image.LANCZOS) if scale < 1 else img
         self.orig = self.base.copy()
@@ -549,6 +596,15 @@ class FusionJob:
             self._persist_meta()
             return
         _pre["detr"] = _detr_first
+        if _detr_first is not None and _detr_first >= 1:
+            # .15 fastest: DETR already confirms people -- seg
+            # (first load ~12s) + face pre-checks only arbitrated
+            # false positives, which DETR>=1 settles. Straight
+            # to clean; meta records what was skipped.
+            self.meta["original_persons_detr"] = _detr_first
+            self.meta["original_faces"] = None
+            self.meta["human_seg_fraction"] = None
+            return self._do_clean_edit([], None)
         _ths = [threading.Thread(target=_bg, args=("frac", _human_seg_fraction), daemon=True)]
         for _t in _ths:
             _t.start()
@@ -625,6 +681,12 @@ class FusionJob:
             self.meta["clean_base_needs_review"] = False
             self._persist_meta()
             return
+        return self._do_clean_edit(boxes, frac)
+
+    def _do_clean_edit(self, boxes, frac):
+        """Clean edit itself (.15: hedge 25->10s, max_wait 45;
+        result stored as clean_base_img for redraws -- speculative
+        parallel slots keep their original-base snapshot)."""
         prompt = ("Remove every person from this photo completely. "
                   "Rebuild the background behind them naturally -- "
                   "ground, walls, vegetation, signs continue "
@@ -652,14 +714,23 @@ class FusionJob:
                 finally:
                     if getattr(prov, "last_diag", None):
                         self.meta["clean_diag"] = prov.last_diag
-            img = run_hedged(_clean_call, 25.0, HedgeBudget(max_hedges=1),
-                             max_wait=80.0).convert("RGB")
+            img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S, HedgeBudget(max_hedges=1),
+                             max_wait=45.0).convert("RGB")
             img.save(os.path.join(self.dir, "clean_base.png"))
-            self.base = img
+            self.clean_base_img = img
+            if not getattr(self, "_slots_started", False):
+                self.base = img
             # Post-clean local re-verify (Cue seq1524): a returned
             # edit is not proof people are gone. Residual seg over
             # threshold (or seg now unavailable) -> needs_review.
-            resid = _human_seg_fraction(img)
+            # .15: DETR resid (~seconds) before seg (first load
+            # ~12s); seg only when DETR unavailable.
+            _rd = _detr_person_count(img)
+            if _rd is not None:
+                resid = 0.0 if _rd == 0 else 1.0
+                self.meta["clean_base_residual_detr"] = _rd
+            else:
+                resid = _human_seg_fraction(img)
             self.meta["clean_base_residual_fraction"] = (
                 None if resid is None else round(resid, 4))
             if resid is None or resid > HUMAN_SEG_THRESHOLD:
@@ -706,7 +777,7 @@ class FusionJob:
         return img, {"locked_band_mean_abs_diff":
                      round(float(abs(a - b).mean()), 2)}
 
-    def _agnes_plain(self, shot, slot=0, diag_sink=None):
+    def _agnes_plain(self, shot, slot=0, diag_sink=None, base=None):
         """Agnes whole-frame edit (30.3s measured), no paste-back.
 
         The old museum sign-region lockback paste was removed
@@ -716,7 +787,8 @@ class FusionJob:
         Whole-frame fusion only."""
         prov = _AG(timeout=55)
         try:
-            return prov.edit(self.base, self._prompt(shot), slot=slot)
+            return prov.edit(base if base is not None else self.base,
+                             self._prompt(shot), slot=slot)
         except Exception as e:
             if getattr(e, "kind", None) == "connect":
                 self._agnes_down_reason = str(e)[:200]
@@ -730,43 +802,122 @@ class FusionJob:
             if diag_sink is not None and d:
                 diag_sink.append(d)
 
-    def _provider_edit(self, name, shot, slot=0):
-        """One engine call. Only Agnes is hedged (60s; ~30s measured).
-        ModelScope normally takes 112-347s, so a 60s hedge there
-        double-fires almost every time and burns double quota
-        (Pickle seq1334) -- fallbacks and explicit ModelScope /
-        Cloudflare / mock run direct, never hedged."""
+    def _provider_edit(self, name, shot, slot=0, base=None):
+        """One engine call. .15 fastest race for Agnes primary:
+        Cloudflare at t0, Agnes at +6s if CF has not landed,
+        Agnes duplicate at +16s (CF single measured 4.3-5.1s,
+        five concurrent 7.7s whole group vs Agnes 1K single
+        16.4s; owner 2026-12-26 'only fast, fastest' -- CF
+        quality is visibly weaker: input <512, oversaturated,
+        softer, and CF burns ~91/day quota = ~18 groups/day,
+        after which Agnes hedge path carries the group. That
+        is the explicit speed trade.)
+        First success wins. Diag = earliest SUCCESSFUL attempt
+        (Pickle seq1757: _sink[-1] could be the loser)."""
+        base = base if base is not None else self.base
         if name == "agnes":
             if self._agnes_down.is_set():
-                # Connect failure already proven this batch: do
-                # not hedge, do not re-probe -- straight to CF.
                 raise _ProviderError(
                     "Agnes circuit open (connect failure earlier "
                     f"this batch): {self._agnes_down_reason}",
                     retryable=True, kind="connect")
-            _attempt = [0]
-            _sink = []
-            def _call():
-                _attempt[0] += 1
-                # Hedge duplicate goes to the NEXT key (slot+1),
-                # not the same busy key/semaphore as the original.
-                return self._agnes_plain(
-                    shot, slot + _attempt[0] - 1, diag_sink=_sink)
+            _slots = _AttemptSlots()
+            _sink = []  # (t_end, ok, diag)
+            _sink_lock = threading.Lock()
+            def _record(ok, diag):
+                if diag:
+                    with _sink_lock:
+                        _sink.append((time.monotonic(), ok, diag))
+            def _agnes_call():
+                _d = []
+                try:
+                    img = self._agnes_plain(
+                        shot, slot + _slots.take(), diag_sink=_d,
+                        base=base)
+                    _record(True, _d[-1] if _d else None)
+                    return img
+                except Exception:
+                    _record(False, _d[-1] if _d else None)
+                    raise
+            def _cf_call():
+                prov = _CF()
+                try:
+                    img = prov.edit(base, self._prompt(shot))
+                    _record(True, getattr(prov, "last_diag", None))
+                    return img
+                except Exception:
+                    _record(False, getattr(prov, "last_diag", None))
+                    raise
+            results, errors = [], []
+            cond = threading.Condition()
+            alive = [0]
+            def _worker(fn):
+                try:
+                    r = fn()
+                    with cond:
+                        if not results:
+                            results.append(r)
+                except Exception as e:  # noqa: BLE001
+                    if _is_429(e) or getattr(e, "status", None) in range(500, 600):
+                        self.hedge_budget.stop()
+                    with cond:
+                        errors.append(e)
+                finally:
+                    with cond:
+                        alive[0] -= 1
+                        cond.notify_all()
+            def _spawn(fn):
+                with cond:
+                    alive[0] += 1
+                threading.Thread(target=_worker, args=(fn,),
+                                 daemon=True).start()
+            def _wait_until(t_abs):
+                with cond:
+                    while not results and alive[0] > 0:
+                        left = t_abs - time.monotonic()
+                        if left <= 0:
+                            break
+                        cond.wait(left)
+                    return bool(results) or alive[0] == 0
             try:
-                return run_hedged(_call, 35.0, self.hedge_budget,
-                                  max_wait=95.0)
+                t0 = time.monotonic()
+                _cf_first = _CF().available()
+                _spawn(_cf_call if _cf_first else _agnes_call)
+                # stage 2 at +6s (or fast-fail): the other engine
+                if not _wait_until(t0 + RACE_AGNES_AFTER_S):
+                    _spawn(_agnes_call if _cf_first else _cf_call)
+                    # stage 3 at +16s: Agnes duplicate across keys
+                    if not _wait_until(t0 + RACE_AGNES_DUP_AFTER_S):
+                        _spawn(_agnes_call)
+                elif not results and errors:
+                    # first engine settled failed: other now
+                    _spawn(_agnes_call if _cf_first else _cf_call)
+                _wait_until(t0 + RACE_MAX_WAIT_S)
+                with cond:
+                    if results:
+                        return results[0]
+                    if errors:
+                        # prefer 429/5xx signal like hedge.py
+                        for e in errors:
+                            if _is_429(e):
+                                raise e
+                        raise errors[0]
+                raise TimeoutError(f"race slot exceeded {RACE_MAX_WAIT_S}s")
             finally:
-                if _sink:
-                    self._diag_tls.diag = _sink[-1]
+                with _sink_lock:
+                    ok_diags = [d for _t, ok, d in sorted(_sink) if ok]
+                    self._diag_tls.diag = (
+                        ok_diags[0] if ok_diags else
+                        (_sink[-1][2] if _sink else None))
         if name == "cloudflare":
             prov = _CF()
             try:
-                return prov.edit(self.base, self._prompt(shot))
+                return prov.edit(base, self._prompt(shot))
             finally:
                 self._diag_tls.diag = getattr(prov, "last_diag", None)
         if name == "modelscope":
-            return _MS(timeout=600).edit(self.base, self._prompt(shot))
-        return _MOCK().edit(self.base, self._prompt(shot))
+            return _MS(timeout=600).edit(base, self._prompt(shot))
+        return _MOCK().edit(base, self._prompt(shot))
 
     def _run_slot(self, i):
         """Single-flight per slot (Cue seq1367). Returns False at
@@ -794,6 +945,8 @@ class FusionJob:
         # incomplete five. No interleaving writes a stale verdict
         # over a running slot.
         with self._commit_lock:
+            if getattr(self, "_published", None):
+                self._published.discard(i)
             # Redraw must not carry the previous image's verdicts
             # (Pickle seq1334): clear stale fail/gate/override fields
             # before regenerating; _apply_gates re-derives the rest.
@@ -803,7 +956,7 @@ class FusionJob:
                        "manual_checklist_status", "composition",
                        "output_size", "retry_note", "diag",
                        "attempts",
-                       "clean_base_needs_review"):
+                       "clean_base_needs_review", "_face_pre"):
                 slot.pop(_k, None)
             slot["status"] = "running"
             slot["stage"] = "生成中"
@@ -831,6 +984,11 @@ class FusionJob:
         self._persist_meta()
         self.t0 = self.t0 or time.time()  # direct _run_slot safety
         t0 = time.time()
+        # .15 speculative clean: snapshot the base this slot
+        # actually generates from (clean thread may publish
+        # clean_base_img mid-flight; later slots/redraws use it,
+        # in-flight slots keep a consistent snapshot + gate base)
+        _base_snap = getattr(self, "clean_base_img", None) or self.base
         # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
         # free engines in preference order (Agnes, Cloudflare,
         # ModelScope last). Explicit mock stays offline: no fallback
@@ -856,7 +1014,7 @@ class FusionJob:
             self._diag_tls.diag = None
             try:
                 try:
-                    img = self._provider_edit(pname, shot, i)
+                    img = self._provider_edit(pname, shot, i, base=_base_snap)
                 except Exception as e:  # noqa: BLE001
                     slot["stage"] = "限流等待重试"
                     # Agnes 429: one short-backoff retry before
@@ -868,7 +1026,7 @@ class FusionJob:
                         f"agnes 429, backoff {AGNES_429_BACKOFF_S}s "
                         "then one retry")
                     time.sleep(AGNES_429_BACKOFF_S)
-                    img = self._provider_edit(pname, shot, i)
+                    img = self._provider_edit(pname, shot, i, base=_base_snap)
                 # Atomic publish: a half-written file must never be
                 # served/zipped as a finished slot (Cue seq1355).
                 # Unique tmp per attempt (Cue seq1367): even a
@@ -884,7 +1042,21 @@ class FusionJob:
                         os.remove(_tmp)
                     raise
                 slot["status"] = "done"
-                slot["provider"] = pname
+                _diag_now = getattr(self._diag_tls, "diag", None) or {}
+                slot["provider"] = _diag_now.get("provider") or pname
+                # .15: first image timestamp at publish, not
+                # after composition/face gates
+                with self.lock:
+                    if "first_image_ms" not in self.meta:
+                        self.meta["first_image_ms"] = int(
+                            (time.time() - self.t0) * 1000)
+                    _pub = getattr(self, "_published", None)
+                    if _pub is None:
+                        _pub = self._published = set()
+                    _pub.add(i)
+                    if len(_pub) == 5 and "total_5_ms" not in self.meta:
+                        self.meta["total_5_ms"] = int(
+                            (time.time() - self.t0) * 1000)
                 if failures:
                     slot["fail_reason"] = (
                         "; ".join(failures) + f"; {pname} fallback")
@@ -930,7 +1102,7 @@ class FusionJob:
                     _img = _Image.open(os.path.join(self.dir, f"slot{i + 1}.jpg"))
                     slot["output_size"] = list(_img.size)
                     slot["gate_fails"] = _gate_slot(
-                        _img, self.base, mode=self.mode,
+                        _img, _base_snap, mode=self.mode,
                         metrics_out=_metrics, shot_name=name,
                         original=getattr(self, "orig", None))
                 except Exception as e:  # noqa: BLE001
@@ -938,6 +1110,19 @@ class FusionJob:
                 # Metrics persist pass or fail (seq1457 P0).
                 slot["composition"] = _metrics or {
                     "status": "gate_error"}
+                # .15: face gate here, parallel across slot
+                # threads; _apply_gates reuses it when the file
+                # identity still matches, else recomputes.
+                try:
+                    _fv, _fd = _face_gate(_img)
+                    _st = os.stat(os.path.join(
+                        self.dir, f"slot{i + 1}.jpg"))
+                    slot["_face_pre"] = {
+                        "verdict": _fv, "detail": _fd,
+                        "sig": [_st.st_ino, _st.st_mtime_ns,
+                                _st.st_size]}
+                except Exception:
+                    slot.pop("_face_pre", None)
                 if slot["gate_fails"]:
                     slot["status"] = "needs_review"
                     # seq1491: bright-green / original-residual
@@ -1018,6 +1203,9 @@ class FusionJob:
                     slot["face_gate_detail"] = "gates disabled by user/env"
             return
         def face_gate(img):
+            return _face_gate(img)
+            # (legacy body below unreachable; module _face_gate
+            # is the single source since .15)
             # Frontal only: side profile / back / bowed are allowed.
             try:
                 import cv2
@@ -1088,7 +1276,11 @@ class FusionJob:
                     "done", "needs_review"):
                 continue
             snapshot[i] = {"img": img, "sig": sig}
-            verdict, detail = face_gate(img)
+            _pre = slot.get("_face_pre") or {}
+            if list(_pre.get("sig") or []) == list(sig):
+                verdict, detail = _pre["verdict"], _pre["detail"]
+            else:
+                verdict, detail = face_gate(img)
             if _sig(path) != sig or slot["status"] not in (
                     "done", "needs_review"):
                 snapshot[i] = None
@@ -1208,7 +1400,20 @@ class FusionJob:
 
     def run_all(self):
         self.t0 = time.time()
-        self._clean_original_people()
+        # .15 fastest: warm endpoint probe/TLS pool and run
+        # clean SPECULATIVELY in parallel with the five slots.
+        # Slots snapshot the original base (prompt already
+        # orders original-people removal first; residual gate
+        # auto-redraws once, on the clean base if it landed).
+        # Person-base group time ~= max(clean, slots) instead
+        # of clean + slots. Trade: clean quota may be spent
+        # even when slots needed no redraw; clean verdict still
+        # propagates needs_review before gates complete.
+        threading.Thread(target=_AG.warm_endpoint, daemon=True).start()
+        self._slots_started = True
+        _clean_th = threading.Thread(
+            target=self._clean_original_people, daemon=True)
+        _clean_th.start()
         with _TPE(max_workers=5) as ex:
             futs = []
             # No stagger: slots map slot%keys (3 keys -> 2+2+1),
@@ -1217,6 +1422,8 @@ class FusionJob:
             futs = [ex.submit(self._run_slot, i) for i in range(5)]
             for f in futs:
                 f.result()
+        _clean_th.join(timeout=60)
+        self._propagate_clean_base_review()
         self._apply_gates()  # incl. group_gate_fails recompute
 
     def _bump_variant(self, i):
@@ -1397,11 +1604,37 @@ def _self_update():
             msg="新版 " + remote + " 下载失败（无单一更新源能整套"
                 "下齐 11 文件），仍用 " + local)
         return
-    for name, data in staged.items():
-        tmp = os.path.join(ROOT, name + ".upd")
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, os.path.join(ROOT, name))
+    # Cue seq1760: per-file replace is not atomic as a SET.
+    # Mitigation: back up every current file first, replace
+    # VERSION strictly LAST (a crash mid-set leaves the old
+    # VERSION, so next start re-downloads and repairs the
+    # whole set), and roll back from backups on any error.
+    _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
+    _backups = {}
+    try:
+        for name in _order:
+            cur = os.path.join(ROOT, name)
+            if os.path.exists(cur):
+                with open(cur, "rb") as f:
+                    _backups[name] = f.read()
+        for name in _order:
+            tmp = os.path.join(ROOT, name + ".upd")
+            with open(tmp, "wb") as f:
+                f.write(staged[name])
+            os.replace(tmp, os.path.join(ROOT, name))
+    except Exception as e:
+        for name, data in _backups.items():
+            try:
+                tmp = os.path.join(ROOT, name + ".upd")
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, os.path.join(ROOT, name))
+            except Exception:
+                pass
+        UPDATE_STATUS.update(state="fail",
+            msg="新版 " + remote + " 替换失败已回滚（" + repr(e)
+                + "），仍用 " + local)
+        return
     UPDATE_STATUS.update(state="done",
         msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
             "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
