@@ -64,6 +64,26 @@ def _dot_env():
     return env
 
 
+def agnes_bases(env=None):
+    """Agnes endpoint bases in race order (single source for the
+    provider and the UI connect-test, Pickle seq1774 #3: the
+    connect-test hardcoded the relay host and ignored
+    AGNES_RELAY_BASE=none / custom relay). env defaults to
+    os.environ overlaid with .env (env wins), matching
+    AgnesProvider's own merge."""
+    if env is None:
+        env = dict(os.environ)
+        for k, v in _dot_env().items():
+            env.setdefault(k, v)
+    relay = env.get("AGNES_RELAY_BASE",
+                    "https://agnes-relay.1006116687.workers.dev/v1")
+    bases = ["https://apihub.agnes-ai.com/v1",
+             "https://apihub.agnes-ai.cn/v1"]
+    if relay and relay.strip().lower() != "none":
+        bases.append(relay.strip().rstrip("/"))
+    return bases
+
+
 def resolve_proxy(host=None):
     """Explicit proxy resolution (2026-12-26, user WinError 10060:
     Agnes unreachable direct from the user's network).
@@ -851,12 +871,7 @@ class AgnesProvider:
         # workers.dev reachability from CN is NOT guaranteed --
         # if all three fail the circuit breaker still falls to
         # CF, and a local node via PHOTO_FIVE_PROXY remains.
-        relay = env.get("AGNES_RELAY_BASE",
-                        "https://agnes-relay.1006116687.workers.dev/v1")
-        self.bases = ["https://apihub.agnes-ai.com/v1",
-                      "https://apihub.agnes-ai.cn/v1"]
-        if relay and relay.lower() != "none":
-            self.bases.append(relay.rstrip("/"))
+        self.bases = agnes_bases(env)
 
     def available(self):
         return bool(self.key)
