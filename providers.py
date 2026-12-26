@@ -100,13 +100,64 @@ def proxy_display(proxy):
     return f"{u.scheme}://{u.hostname}:{u.port or ''}".rstrip(":")
 
 
+class _TunnelResponse:
+    """Minimal urlopen-response shim for the socks5 path: read(),
+    headers.get_content_type(), context manager. HTTPError raised
+    by caller-visible status in _urlopen, mirroring urllib."""
+    def __init__(self, status, headers, body):
+        self.status = status
+        self._body = body
+        self.headers = headers
+    def read(self, *a):
+        return self._body
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
 def _urlopen(req, timeout):
     """urlopen with the explicit proxy above (CF and other urllib
-    callers). No proxy -> plain urlopen (system default)."""
+    callers). No proxy -> plain urlopen (system default).
+    Pickle seq1757: urllib ProxyHandler does NOT speak socks5 --
+    handing it a socks5:// proxy silently breaks CF/DETR for
+    users whose proxy is socks5. Route socks5/socks5h through
+    the raw tunnel (_proxy_tunnel + TLS + http.client) instead."""
     host = urlparse(req.full_url).hostname
     proxy = resolve_proxy(host)
     if not proxy:
-        return urllib.request.urlopen(req, timeout=timeout)
+        # Cue seq1760: plain urlopen implicitly uses system/
+        # env proxies, so PHOTO_FIVE_PROXY=none did NOT force
+        # direct on this path. Empty ProxyHandler = direct.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    scheme = urlparse(proxy).scheme.lower()
+    if scheme in ("socks5", "socks5h"):
+        u = urlparse(req.full_url)
+        if u.scheme != "https":
+            raise ProviderError(
+                f"socks5 proxy path supports https only: {u.scheme}")
+        sock = _tls_connect(host, u.port or 443,
+                            min(timeout, 10.0), proxy)
+        sock.settimeout(timeout)
+        conn = http.client.HTTPSConnection(host, timeout=timeout)
+        conn.sock = sock
+        path = u.path + (("?" + u.query) if u.query else "")
+        headers = {k: v for k, v in req.header_items()}
+        try:
+            conn.request(req.get_method(), path, body=req.data,
+                         headers=headers)
+            r = conn.getresponse()
+            body = r.read()
+            status, hdrs = r.status, r.headers
+        finally:
+            conn.close()
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, status, "socks5 tunnel HTTP error",
+                hdrs, io.BytesIO(body))
+        return _TunnelResponse(status, hdrs, body)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     return opener.open(req, timeout=timeout)
@@ -383,17 +434,18 @@ class CloudflareProvider:
         tiles = [(0, 0, W, H), (0, int(H * 0.30), W, int(H * 0.80))]
         # Tiles in parallel (2026-12-26 speed): two serial CF
         # calls with 60s timeouts sat in front of every job.
-        # Parallel + 20s cap bounds the pre-check at ~one call.
+        # Parallel + 10s cap bounds the pre-check at ~one call
+        # (.15 fastest: 768px/q80 tiles, DETR needs no more).
         def _tile(tile):
             x0, y0, x1, y1 = tile
             crop = img.crop((x0, y0, x1, y1)).convert("RGB")
-            scale = min(1.0, 1024 / max(crop.size))
+            scale = min(1.0, 768 / max(crop.size))
             if scale < 1.0:
                 crop = crop.resize((max(16, int(crop.width * scale)),
                                     max(16, int(crop.height * scale))),
                                    Image.LANCZOS)
             buf = io.BytesIO()
-            crop.save(buf, "JPEG", quality=85)
+            crop.save(buf, "JPEG", quality=80)
             body = json.dumps({"image": list(buf.getvalue())}).encode()
             req = urllib.request.Request(
                 f"https://api.cloudflare.com/client/v4/accounts/"
@@ -402,7 +454,7 @@ class CloudflareProvider:
                 headers={"Authorization": "Bearer " + self.token,
                          "Content-Type": "application/json"})
             try:
-                with _urlopen(req, timeout=20) as r:
+                with _urlopen(req, timeout=10) as r:
                     j = json.loads(r.read().decode("utf-8", "replace"))
             except urllib.error.HTTPError as e:
                 raise ProviderError(
@@ -478,6 +530,26 @@ class CloudflareProvider:
             headers={"Authorization": "Bearer " + self.token,
                      "Content-Type": f"multipart/form-data; boundary={boundary}"})
         _t0 = time.monotonic()
+        def _finish(img):
+            # Cue seq1760: requesting 1024 is not enforcing it;
+            # CF may return smaller. Normalise long edge to
+            # exactly 1024 so fallback size is a guarantee.
+            if max(img.size) != 1024:
+                sc = 1024 / max(img.size)
+                img = img.resize(
+                    (max(16, round(img.size[0] * sc)),
+                     max(16, round(img.size[1] * sc))),
+                    Image.LANCZOS)
+            self.last_diag = {
+                "provider": "cloudflare",
+                "endpoint": "api.cloudflare.com",
+                "connect_ms": None,
+                "gen_ms": int((time.monotonic() - _t0) * 1000),
+                "proxy": proxy_display(
+                    resolve_proxy("api.cloudflare.com")),
+                "requested_out": [out_w, out_h],
+                "out": list(img.size)}
+            return img
         try:
             with _urlopen(req, timeout=self.timeout) as r:
                 data = r.read()
@@ -497,15 +569,7 @@ class CloudflareProvider:
                 if b64:
                     img = Image.open(io.BytesIO(
                         base64.b64decode(b64))).convert("RGB")
-                    self.last_diag = {
-                        "provider": "cloudflare",
-                        "endpoint": "api.cloudflare.com",
-                        "connect_ms": None,
-                        "gen_ms": int((time.monotonic() - _t0) * 1000),
-                        "proxy": proxy_display(
-                            resolve_proxy("api.cloudflare.com")),
-                        "out": list(img.size)}
-                    return img
+                    return _finish(img)
                 raise ProviderError(f"Cloudflare JSON no image: {str(j)[:300]}")
             except ProviderError:
                 raise
@@ -515,13 +579,7 @@ class CloudflareProvider:
             img = Image.open(io.BytesIO(data)).convert("RGB")
         except Exception:
             raise ProviderError(f"Cloudflare non-image response: {data[:200]!r}")
-        self.last_diag = {
-            "provider": "cloudflare", "endpoint": "api.cloudflare.com",
-            "connect_ms": None,
-            "gen_ms": int((time.monotonic() - _t0) * 1000),
-            "proxy": proxy_display(resolve_proxy("api.cloudflare.com")),
-            "out": list(img.size)}
-        return img
+        return _finish(img)
 
 
 
@@ -685,7 +743,9 @@ class AgnesProvider:
 
     # Multi-key pool (2026-12-25): AGNES_API_KEYS=k1,k2,... or
     # AGNES_API_KEY + AGNES_API_KEY_2..9 (env or .env). Five slots
-    # spread across keys, per-key concurrency capped (default 2,
+    # spread across keys, per-key concurrency capped (default 3
+    # since .15 fastest: 5 slots + early hedges must not queue
+    # behind the semaphore; 429 stops hedging batch-wide,
     # AGNES_PER_KEY_CONCURRENCY), 429 rotates to the next key.
     _sems = {}
     _sems_lock = threading.Lock()
@@ -695,13 +755,58 @@ class AgnesProvider:
     # instead of re-probing per slot. Keyed by proxy route.
     _endpoint_cache = None
     _endpoint_lock = threading.Lock()
+    # Keep-alive pool (.15 fastest): TLS handshake per call was
+    # pure overhead on every slot/hedge/clean. Successful
+    # connections return here keyed by host; checkout reuses.
+    _conn_pool = {}
+    _conn_pool_lock = threading.Lock()
+
+    @classmethod
+    def _pool_put(cls, host, conn):
+        with cls._conn_pool_lock:
+            lst = cls._conn_pool.setdefault(host, [])
+            if len(lst) < 12:
+                lst.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def _pool_get(cls, host):
+        with cls._conn_pool_lock:
+            lst = cls._conn_pool.get(host) or []
+            while lst:
+                conn = lst.pop()
+                if conn.sock is not None:
+                    return conn
+        return None
+
+    @classmethod
+    def warm_endpoint(cls):
+        """Background warm-up: race endpoints + park the winning
+        TLS connection in the pool so slot1/clean skip probe and
+        handshake. Best-effort, never raises."""
+        try:
+            prov = cls(timeout=55)
+            if not prov.available():
+                return
+            base, sock, _ms, _proxy = prov._pick_endpoint()
+            if sock is not None:
+                host = urlparse(base).hostname
+                conn = http.client.HTTPSConnection(host, timeout=55)
+                conn.sock = sock
+                cls._pool_put(host, conn)
+        except Exception:
+            pass
 
     @classmethod
     def _sem(cls, key):
         with cls._sems_lock:
             if key not in cls._sems:
                 cap = max(1, int(os.environ.get(
-                    "AGNES_PER_KEY_CONCURRENCY", "2")))
+                    "AGNES_PER_KEY_CONCURRENCY", "3")))
                 cls._sems[key] = threading.Semaphore(cap)
             return cls._sems[key]
 
@@ -805,23 +910,23 @@ class AgnesProvider:
         # (measured 2026-12-26). Clean step goes through this same
         # edit path, so it is capped too. Cloudflare fallback is
         # already <=1024 output / <512 input, aligned as-is.
-        # Upload downscale aligned to the 1K tier: cap at
-        # 1280px/q85 instead of sending a ~1MB 2400px data URI
+        # Upload downscale (.15 fastest): cap at 1024px/q80
+        # (was 1280/q85) instead of sending a ~1MB 2400px data URI
         # per call on the user's uplink. Honest caliber (Cue
         # seq1728): this DOES reduce input detail fed to the
         # model; what is unchanged is the output spec -- and
         # that spec itself changed by owner decision to the 1K
         # cap above. Do not claim "quality unchanged".
         up = base_img
-        if max(w, h) > 1280:
-            s = 1280 / max(w, h)
+        if max(w, h) > 1024:
+            s = 1024 / max(w, h)
             up = base_img.resize((max(16, int(w * s)),
                                   max(16, int(h * s))), Image.LANCZOS)
         body = json.dumps({
             "model": self.model, "prompt": prompt,
             "size": "1K",
             "ratio": f"{ratio[0]}:{ratio[1]}",
-            "extra_body": {"image": [_img_to_data_uri(up, quality=85)]},
+            "extra_body": {"image": [_img_to_data_uri(up, quality=80)]},
         }).encode()
         # Connect/read split + endpoint race (2026-12-26, user
         # .13 screenshot: every slot 80-90s, WinError 10060 ->
@@ -837,18 +942,35 @@ class AgnesProvider:
         # failure therefore surfaces in <=~6s and the caller
         # falls back / circuit-breaks instead of stacking
         # 35s-hedge + second connect timeout.
-        last_connect_err = None
-        for attempt in range(2):
-            base, sock, connect_ms, proxy = self._pick_endpoint()
-            host = urlparse(base).hostname
-            path = urlparse(base).path + "/images/generations"
-            if sock is None:
+        base, sock, connect_ms, proxy = self._pick_endpoint()
+        host = urlparse(base).hostname
+        path = urlparse(base).path + "/images/generations"
+        # Keep-alive checkout (.15): reuse a pooled TLS conn when
+        # the probe did not hand us a fresh socket. A pooled conn
+        # may be stale (server idle-closed): one fresh retry.
+        conn = None
+        pooled = False
+        if sock is not None:
+            sock.settimeout(self.timeout)
+            conn = http.client.HTTPSConnection(host, timeout=self.timeout)
+            conn.sock = sock
+        else:
+            conn = self._pool_get(host)
+            pooled = conn is not None
+            if conn is not None:
+                conn.timeout = self.timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(self.timeout)
+                connect_ms = 0
+        t_g = time.monotonic()
+        raw_resp = status = None
+        for _try in range(2):
+            if conn is None:
                 t_c = time.monotonic()
                 try:
                     sock = _tls_connect(host, 443,
                                         self.connect_timeout, proxy)
                 except Exception as e:
-                    last_connect_err = e
                     self._invalidate_endpoint(base)
                     self.last_diag = {
                         "provider": "agnes", "endpoint": host,
@@ -856,36 +978,46 @@ class AgnesProvider:
                         "gen_ms": None,
                         "proxy": proxy_display(proxy),
                         "error": f"connect: {e}"}
-                    if attempt == 0:
-                        continue  # re-probe: the other endpoint may work
                     raise ProviderError(
                         f"Agnes connect failed ({host} via "
                         f"{proxy_display(proxy)}): {e}",
                         retryable=True, kind="connect")
                 connect_ms = int((time.monotonic() - t_c) * 1000)
-            break
-        sock.settimeout(self.timeout)  # read/generation budget
-        conn = http.client.HTTPSConnection(host, timeout=self.timeout)
-        conn.sock = sock
-        t_g = time.monotonic()
-        try:
-            conn.request("POST", path, body=body, headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + key})
-            r = conn.getresponse()
-            raw_resp = r.read()
-            status = r.status
-        except Exception as e:
-            self.last_diag = {
-                "provider": "agnes", "endpoint": host,
-                "connect_ms": connect_ms,
-                "gen_ms": int((time.monotonic() - t_g) * 1000),
-                "proxy": proxy_display(proxy),
-                "error": f"read: {e}"}
-            raise ProviderError(f"Agnes network: {e}",
-                                retryable=True, kind="read")
-        finally:
-            conn.close()
+                sock.settimeout(self.timeout)
+                conn = http.client.HTTPSConnection(
+                    host, timeout=self.timeout)
+                conn.sock = sock
+                pooled = False
+            try:
+                conn.request("POST", path, body=body, headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + key})
+                r = conn.getresponse()
+                raw_resp = r.read()
+                status = r.status
+                if getattr(r, "will_close", True):
+                    conn.close()
+                else:
+                    self._pool_put(host, conn)
+                conn = None
+                break
+            except Exception as e:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                if pooled and _try == 0:
+                    pooled = False
+                    continue  # stale pooled conn: fresh retry once
+                self.last_diag = {
+                    "provider": "agnes", "endpoint": host,
+                    "connect_ms": connect_ms,
+                    "gen_ms": int((time.monotonic() - t_g) * 1000),
+                    "proxy": proxy_display(proxy),
+                    "error": f"read: {e}"}
+                raise ProviderError(f"Agnes network: {e}",
+                                    retryable=True, kind="read")
         gen_ms = int((time.monotonic() - t_g) * 1000)
         self.last_diag = {
             "provider": "agnes", "endpoint": host,
@@ -934,14 +1066,19 @@ class AgnesProvider:
         circuit-breaks), negative-cached for 120s. The probe lock
         serializes the five concurrent first slots into one race.
         """
-        proxy = resolve_proxy(urlparse(self.bases[0]).hostname)
-        route = proxy_display(proxy)
+        # NO_PROXY is per-host (Pickle seq1757): .com may bypass
+        # while .cn needs the proxy or vice versa. Resolve each
+        # endpoint's own route; cache key covers both.
+        proxies = {b: resolve_proxy(urlparse(b).hostname)
+                   for b in self.bases}
+        route = "|".join(proxy_display(proxies[b]) for b in self.bases)
         with AgnesProvider._endpoint_lock:
             c = AgnesProvider._endpoint_cache
             if c and c.get("route") == route:
                 age = time.monotonic() - c["ts"]
                 if c["ok"] and age < 1800:
-                    return c["base"], None, c["connect_ms"], proxy
+                    return (c["base"], None, c["connect_ms"],
+                            proxies[c["base"]])
                 if not c["ok"] and age < 120:
                     raise ProviderError(
                         f"Agnes endpoints unreachable (cached probe, "
@@ -957,7 +1094,8 @@ class AgnesProvider:
                 t0 = time.monotonic()
                 try:
                     sock = _tls_connect(host, 443,
-                                        self.probe_timeout, proxy)
+                                        self.probe_timeout,
+                                        proxies[base])
                 except Exception as e:
                     with lock:
                         results[base] = (None, None, e)
@@ -1008,9 +1146,10 @@ class AgnesProvider:
                     "ok": True, "base": winner, "route": route,
                     "ts": time.monotonic(), "connect_ms": ms}
                 print(f"[agnes] probe winner="
-                      f"{urlparse(winner).hostname} via {route} "
+                      f"{urlparse(winner).hostname} via "
+                      f"{proxy_display(proxies[winner])} "
                       f"connect_ms={ms}", file=sys.stderr)
-                return winner, sock, ms, proxy
+                return winner, sock, ms, proxies[winner]
 
 
 def get_provider(name=None):
