@@ -1,0 +1,965 @@
+--- app.py.bak-20261226-pre-fast15	2026-12-26 04:39:52.521501373 +0000
++++ app.py	2026-12-26 05:00:55.410960668 +0000
+@@ -209,6 +209,44 @@
+     return thumbnail_pair_diffs_images(images)
+ 
+ 
++def _face_gate(img):
++    """Frontal-face gate (moved module-level .15 so each slot
++    thread runs it in parallel instead of _apply_gates serially
++    over five). Frontal only: side/back/bowed allowed.
++    minNeighbors=10 calibrated 2026-12-25 (6 false-fired on
++    stone/sign, 10 -> 0); strong = survives 20 (Cue seq1404)."""
++    try:
++        import cv2
++        import numpy as _np
++    except Exception as e:  # noqa: BLE001
++        return "skipped", f"opencv unavailable: {e}"
++    try:
++        cascade = cv2.CascadeClassifier(
++            cv2.data.haarcascades
++            + "haarcascade_frontalface_default.xml")
++        if cascade.empty():
++            return "skipped", "haar cascade failed to load"
++        # .15: detect at <=1280px (boxes only evidence here)
++        if max(img.size) > 1280:
++            _sc = 1280 / max(img.size)
++            img = img.resize((max(16, round(img.size[0] * _sc)),
++                              max(16, round(img.size[1] * _sc))),
++                             _Image.LANCZOS)
++        grey = cv2.cvtColor(_np.asarray(img), cv2.COLOR_RGB2GRAY)
++        ms = max(36, int(img.size[1] * 0.04))
++        faces = cascade.detectMultiScale(grey, 1.1, 10, minSize=(ms, ms))
++        if len(faces):
++            strong = cascade.detectMultiScale(
++                grey, 1.1, 20, minSize=(ms, ms))
++            if len(strong):
++                return "fail", ("STRONG frontal face(s): "
++                                f"{strong.tolist()}")
++            return "fail", f"frontal face(s): {faces.tolist()}"
++        return "pass", "no frontal face"
++    except Exception as e:  # noqa: BLE001
++        return "skipped", f"face detector error: {e}"
++
++
+ def _cv2_available():
+     try:
+         import cv2  # noqa: F401
+@@ -235,6 +273,11 @@
+ # degrade to Cloudflare low-res fallback).
+ AGNES_429_BACKOFF_S = float(os.environ.get(
+     "PHOTO_FIVE_429_BACKOFF_S", "2"))
++# .15 fastest race stages (seconds from slot start)
++RACE_AGNES_AFTER_S = 6.0  # CF first (.15 fastest)
++RACE_AGNES_DUP_AFTER_S = 16.0
++RACE_MAX_WAIT_S = 56.0
++CLEAN_HEDGE_AFTER_S = 10.0
+ 
+ 
+ # --- original-people trigger (Pickle seq1519 / Cue seq1520) ---
+@@ -442,6 +485,8 @@
+         self._diag_tls = threading.local()
+         self.shots = shots
+         self.hedge_budget = HedgeBudget(max_hedges=5)  # every slot may truncate its tail once  # per batch
++        self.clean_base_img = None
++        self._slots_started = False
+ 
+     def _persist_meta(self):
+         """Atomically persist meta.json in the job dir (seq1457
+@@ -469,7 +514,9 @@
+         img = _Image.open(_io.BytesIO(raw)).convert("RGB")
+         img.save(os.path.join(self.dir, "orig.png"))
+         w, h = img.size
+-        scale = min(1.0, 2400 / max(w, h))  # keep original res (seq1112)
++        scale = min(1.0, 1280 / max(w, h))  # .15 fastest: output
++        # is 1K-capped and uploads <=1024, a 2400px working base
++        # only taxed resize/gate CPU per slot
+         self.base = img.resize((int(w * scale), int(h * scale)),
+                                _Image.LANCZOS) if scale < 1 else img
+         self.orig = self.base.copy()
+@@ -549,6 +596,15 @@
+             self._persist_meta()
+             return
+         _pre["detr"] = _detr_first
++        if _detr_first is not None and _detr_first >= 1:
++            # .15 fastest: DETR already confirms people -- seg
++            # (first load ~12s) + face pre-checks only arbitrated
++            # false positives, which DETR>=1 settles. Straight
++            # to clean; meta records what was skipped.
++            self.meta["original_persons_detr"] = _detr_first
++            self.meta["original_faces"] = None
++            self.meta["human_seg_fraction"] = None
++            return self._do_clean_edit([], None)
+         _ths = [threading.Thread(target=_bg, args=("frac", _human_seg_fraction), daemon=True)]
+         for _t in _ths:
+             _t.start()
+@@ -625,6 +681,12 @@
+             self.meta["clean_base_needs_review"] = False
+             self._persist_meta()
+             return
++        return self._do_clean_edit(boxes, frac)
++
++    def _do_clean_edit(self, boxes, frac):
++        """Clean edit itself (.15: hedge 25->10s, max_wait 45;
++        result stored as clean_base_img for redraws -- speculative
++        parallel slots keep their original-base snapshot)."""
+         prompt = ("Remove every person from this photo completely. "
+                   "Rebuild the background behind them naturally -- "
+                   "ground, walls, vegetation, signs continue "
+@@ -652,14 +714,23 @@
+                 finally:
+                     if getattr(prov, "last_diag", None):
+                         self.meta["clean_diag"] = prov.last_diag
+-            img = run_hedged(_clean_call, 25.0, HedgeBudget(max_hedges=1),
+-                             max_wait=80.0).convert("RGB")
++            img = run_hedged(_clean_call, CLEAN_HEDGE_AFTER_S, HedgeBudget(max_hedges=1),
++                             max_wait=45.0).convert("RGB")
+             img.save(os.path.join(self.dir, "clean_base.png"))
+-            self.base = img
++            self.clean_base_img = img
++            if not getattr(self, "_slots_started", False):
++                self.base = img
+             # Post-clean local re-verify (Cue seq1524): a returned
+             # edit is not proof people are gone. Residual seg over
+             # threshold (or seg now unavailable) -> needs_review.
+-            resid = _human_seg_fraction(img)
++            # .15: DETR resid (~seconds) before seg (first load
++            # ~12s); seg only when DETR unavailable.
++            _rd = _detr_person_count(img)
++            if _rd is not None:
++                resid = 0.0 if _rd == 0 else 1.0
++                self.meta["clean_base_residual_detr"] = _rd
++            else:
++                resid = _human_seg_fraction(img)
+             self.meta["clean_base_residual_fraction"] = (
+                 None if resid is None else round(resid, 4))
+             if resid is None or resid > HUMAN_SEG_THRESHOLD:
+@@ -706,7 +777,7 @@
+         return img, {"locked_band_mean_abs_diff":
+                      round(float(abs(a - b).mean()), 2)}
+ 
+-    def _agnes_plain(self, shot, slot=0, diag_sink=None):
++    def _agnes_plain(self, shot, slot=0, diag_sink=None, base=None):
+         """Agnes whole-frame edit (30.3s measured), no paste-back.
+ 
+         The old museum sign-region lockback paste was removed
+@@ -716,7 +787,8 @@
+         Whole-frame fusion only."""
+         prov = _AG(timeout=55)
+         try:
+-            return prov.edit(self.base, self._prompt(shot), slot=slot)
++            return prov.edit(base if base is not None else self.base,
++                             self._prompt(shot), slot=slot)
+         except Exception as e:
+             if getattr(e, "kind", None) == "connect":
+                 self._agnes_down_reason = str(e)[:200]
+@@ -730,43 +802,122 @@
+             if diag_sink is not None and d:
+                 diag_sink.append(d)
+ 
+-    def _provider_edit(self, name, shot, slot=0):
+-        """One engine call. Only Agnes is hedged (60s; ~30s measured).
+-        ModelScope normally takes 112-347s, so a 60s hedge there
+-        double-fires almost every time and burns double quota
+-        (Pickle seq1334) -- fallbacks and explicit ModelScope /
+-        Cloudflare / mock run direct, never hedged."""
++    def _provider_edit(self, name, shot, slot=0, base=None):
++        """One engine call. .15 fastest race for Agnes primary:
++        Cloudflare at t0, Agnes at +6s if CF has not landed,
++        Agnes duplicate at +16s (CF single measured 4.3-5.1s,
++        five concurrent 7.7s whole group vs Agnes 1K single
++        16.4s; owner 2026-12-26 'only fast, fastest' -- CF
++        quality is visibly weaker: input <512, oversaturated,
++        softer, and CF burns ~91/day quota = ~18 groups/day,
++        after which Agnes hedge path carries the group. That
++        is the explicit speed trade.)
++        First success wins. Diag = earliest SUCCESSFUL attempt
++        (Pickle seq1757: _sink[-1] could be the loser)."""
++        base = base if base is not None else self.base
+         if name == "agnes":
+             if self._agnes_down.is_set():
+-                # Connect failure already proven this batch: do
+-                # not hedge, do not re-probe -- straight to CF.
+                 raise _ProviderError(
+                     "Agnes circuit open (connect failure earlier "
+                     f"this batch): {self._agnes_down_reason}",
+                     retryable=True, kind="connect")
+-            _attempt = [0]
+-            _sink = []
+-            def _call():
+-                _attempt[0] += 1
+-                # Hedge duplicate goes to the NEXT key (slot+1),
+-                # not the same busy key/semaphore as the original.
+-                return self._agnes_plain(
+-                    shot, slot + _attempt[0] - 1, diag_sink=_sink)
++            _slots = _AttemptSlots()
++            _sink = []  # (t_end, ok, diag)
++            _sink_lock = threading.Lock()
++            def _record(ok, diag):
++                if diag:
++                    with _sink_lock:
++                        _sink.append((time.monotonic(), ok, diag))
++            def _agnes_call():
++                _d = []
++                try:
++                    img = self._agnes_plain(
++                        shot, slot + _slots.take(), diag_sink=_d,
++                        base=base)
++                    _record(True, _d[-1] if _d else None)
++                    return img
++                except Exception:
++                    _record(False, _d[-1] if _d else None)
++                    raise
++            def _cf_call():
++                prov = _CF()
++                try:
++                    img = prov.edit(base, self._prompt(shot))
++                    _record(True, getattr(prov, "last_diag", None))
++                    return img
++                except Exception:
++                    _record(False, getattr(prov, "last_diag", None))
++                    raise
++            results, errors = [], []
++            cond = threading.Condition()
++            alive = [0]
++            def _worker(fn):
++                try:
++                    r = fn()
++                    with cond:
++                        if not results:
++                            results.append(r)
++                except Exception as e:  # noqa: BLE001
++                    if _is_429(e) or getattr(e, "status", None) in range(500, 600):
++                        self.hedge_budget.stop()
++                    with cond:
++                        errors.append(e)
++                finally:
++                    with cond:
++                        alive[0] -= 1
++                        cond.notify_all()
++            def _spawn(fn):
++                with cond:
++                    alive[0] += 1
++                threading.Thread(target=_worker, args=(fn,),
++                                 daemon=True).start()
++            def _wait_until(t_abs):
++                with cond:
++                    while not results and alive[0] > 0:
++                        left = t_abs - time.monotonic()
++                        if left <= 0:
++                            break
++                        cond.wait(left)
++                    return bool(results) or alive[0] == 0
+             try:
+-                return run_hedged(_call, 35.0, self.hedge_budget,
+-                                  max_wait=95.0)
++                t0 = time.monotonic()
++                _cf_first = _CF().available()
++                _spawn(_cf_call if _cf_first else _agnes_call)
++                # stage 2 at +6s (or fast-fail): the other engine
++                if not _wait_until(t0 + RACE_AGNES_AFTER_S):
++                    _spawn(_agnes_call if _cf_first else _cf_call)
++                    # stage 3 at +16s: Agnes duplicate across keys
++                    if not _wait_until(t0 + RACE_AGNES_DUP_AFTER_S):
++                        _spawn(_agnes_call)
++                elif not results and errors:
++                    # first engine settled failed: other now
++                    _spawn(_agnes_call if _cf_first else _cf_call)
++                _wait_until(t0 + RACE_MAX_WAIT_S)
++                with cond:
++                    if results:
++                        return results[0]
++                    if errors:
++                        # prefer 429/5xx signal like hedge.py
++                        for e in errors:
++                            if _is_429(e):
++                                raise e
++                        raise errors[0]
++                raise TimeoutError(f"race slot exceeded {RACE_MAX_WAIT_S}s")
+             finally:
+-                if _sink:
+-                    self._diag_tls.diag = _sink[-1]
++                with _sink_lock:
++                    ok_diags = [d for _t, ok, d in sorted(_sink) if ok]
++                    self._diag_tls.diag = (
++                        ok_diags[0] if ok_diags else
++                        (_sink[-1][2] if _sink else None))
+         if name == "cloudflare":
+             prov = _CF()
+             try:
+-                return prov.edit(self.base, self._prompt(shot))
++                return prov.edit(base, self._prompt(shot))
+             finally:
+                 self._diag_tls.diag = getattr(prov, "last_diag", None)
+         if name == "modelscope":
+-            return _MS(timeout=600).edit(self.base, self._prompt(shot))
+-        return _MOCK().edit(self.base, self._prompt(shot))
++            return _MS(timeout=600).edit(base, self._prompt(shot))
++        return _MOCK().edit(base, self._prompt(shot))
+ 
+     def _run_slot(self, i):
+         """Single-flight per slot (Cue seq1367). Returns False at
+@@ -794,6 +945,8 @@
+         # incomplete five. No interleaving writes a stale verdict
+         # over a running slot.
+         with self._commit_lock:
++            if getattr(self, "_published", None):
++                self._published.discard(i)
+             # Redraw must not carry the previous image's verdicts
+             # (Pickle seq1334): clear stale fail/gate/override fields
+             # before regenerating; _apply_gates re-derives the rest.
+@@ -803,7 +956,7 @@
+                        "manual_checklist_status", "composition",
+                        "output_size", "retry_note", "diag",
+                        "attempts",
+-                       "clean_base_needs_review"):
++                       "clean_base_needs_review", "_face_pre"):
+                 slot.pop(_k, None)
+             slot["status"] = "running"
+             slot["stage"] = "生成中"
+@@ -831,6 +984,11 @@
+         self._persist_meta()
+         self.t0 = self.t0 or time.time()  # direct _run_slot safety
+         t0 = time.time()
++        # .15 speculative clean: snapshot the base this slot
++        # actually generates from (clean thread may publish
++        # clean_base_img mid-flight; later slots/redraws use it,
++        # in-flight slots keep a consistent snapshot + gate base)
++        _base_snap = getattr(self, "clean_base_img", None) or self.base
+         # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
+         # free engines in preference order (Agnes, Cloudflare,
+         # ModelScope last). Explicit mock stays offline: no fallback
+@@ -856,7 +1014,7 @@
+             self._diag_tls.diag = None
+             try:
+                 try:
+-                    img = self._provider_edit(pname, shot, i)
++                    img = self._provider_edit(pname, shot, i, base=_base_snap)
+                 except Exception as e:  # noqa: BLE001
+                     slot["stage"] = "限流等待重试"
+                     # Agnes 429: one short-backoff retry before
+@@ -868,7 +1026,7 @@
+                         f"agnes 429, backoff {AGNES_429_BACKOFF_S}s "
+                         "then one retry")
+                     time.sleep(AGNES_429_BACKOFF_S)
+-                    img = self._provider_edit(pname, shot, i)
++                    img = self._provider_edit(pname, shot, i, base=_base_snap)
+                 # Atomic publish: a half-written file must never be
+                 # served/zipped as a finished slot (Cue seq1355).
+                 # Unique tmp per attempt (Cue seq1367): even a
+@@ -884,7 +1042,21 @@
+                         os.remove(_tmp)
+                     raise
+                 slot["status"] = "done"
+-                slot["provider"] = pname
++                _diag_now = getattr(self._diag_tls, "diag", None) or {}
++                slot["provider"] = _diag_now.get("provider") or pname
++                # .15: first image timestamp at publish, not
++                # after composition/face gates
++                with self.lock:
++                    if "first_image_ms" not in self.meta:
++                        self.meta["first_image_ms"] = int(
++                            (time.time() - self.t0) * 1000)
++                    _pub = getattr(self, "_published", None)
++                    if _pub is None:
++                        _pub = self._published = set()
++                    _pub.add(i)
++                    if len(_pub) == 5 and "total_5_ms" not in self.meta:
++                        self.meta["total_5_ms"] = int(
++                            (time.time() - self.t0) * 1000)
+                 if failures:
+                     slot["fail_reason"] = (
+                         "; ".join(failures) + f"; {pname} fallback")
+@@ -930,7 +1102,7 @@
+                     _img = _Image.open(os.path.join(self.dir, f"slot{i + 1}.jpg"))
+                     slot["output_size"] = list(_img.size)
+                     slot["gate_fails"] = _gate_slot(
+-                        _img, self.base, mode=self.mode,
++                        _img, _base_snap, mode=self.mode,
+                         metrics_out=_metrics, shot_name=name,
+                         original=getattr(self, "orig", None))
+                 except Exception as e:  # noqa: BLE001
+@@ -938,6 +1110,19 @@
+                 # Metrics persist pass or fail (seq1457 P0).
+                 slot["composition"] = _metrics or {
+                     "status": "gate_error"}
++                # .15: face gate here, parallel across slot
++                # threads; _apply_gates reuses it when the file
++                # identity still matches, else recomputes.
++                try:
++                    _fv, _fd = _face_gate(_img)
++                    _st = os.stat(os.path.join(
++                        self.dir, f"slot{i + 1}.jpg"))
++                    slot["_face_pre"] = {
++                        "verdict": _fv, "detail": _fd,
++                        "sig": [_st.st_ino, _st.st_mtime_ns,
++                                _st.st_size]}
++                except Exception:
++                    slot.pop("_face_pre", None)
+                 if slot["gate_fails"]:
+                     slot["status"] = "needs_review"
+                     # seq1491: bright-green / original-residual
+@@ -1018,6 +1203,9 @@
+                     slot["face_gate_detail"] = "gates disabled by user/env"
+             return
+         def face_gate(img):
++            return _face_gate(img)
++            # (legacy body below unreachable; module _face_gate
++            # is the single source since .15)
+             # Frontal only: side profile / back / bowed are allowed.
+             try:
+                 import cv2
+@@ -1088,7 +1276,11 @@
+                     "done", "needs_review"):
+                 continue
+             snapshot[i] = {"img": img, "sig": sig}
+-            verdict, detail = face_gate(img)
++            _pre = slot.get("_face_pre") or {}
++            if list(_pre.get("sig") or []) == list(sig):
++                verdict, detail = _pre["verdict"], _pre["detail"]
++            else:
++                verdict, detail = face_gate(img)
+             if _sig(path) != sig or slot["status"] not in (
+                     "done", "needs_review"):
+                 snapshot[i] = None
+@@ -1208,7 +1400,20 @@
+ 
+     def run_all(self):
+         self.t0 = time.time()
+-        self._clean_original_people()
++        # .15 fastest: warm endpoint probe/TLS pool and run
++        # clean SPECULATIVELY in parallel with the five slots.
++        # Slots snapshot the original base (prompt already
++        # orders original-people removal first; residual gate
++        # auto-redraws once, on the clean base if it landed).
++        # Person-base group time ~= max(clean, slots) instead
++        # of clean + slots. Trade: clean quota may be spent
++        # even when slots needed no redraw; clean verdict still
++        # propagates needs_review before gates complete.
++        threading.Thread(target=_AG.warm_endpoint, daemon=True).start()
++        self._slots_started = True
++        _clean_th = threading.Thread(
++            target=self._clean_original_people, daemon=True)
++        _clean_th.start()
+         with _TPE(max_workers=5) as ex:
+             futs = []
+             # No stagger: slots map slot%keys (3 keys -> 2+2+1),
+@@ -1217,6 +1422,8 @@
+             futs = [ex.submit(self._run_slot, i) for i in range(5)]
+             for f in futs:
+                 f.result()
++        _clean_th.join(timeout=60)
++        self._propagate_clean_base_review()
+         self._apply_gates()  # incl. group_gate_fails recompute
+ 
+     def _bump_variant(self, i):
+@@ -1397,11 +1604,37 @@
+             msg="新版 " + remote + " 下载失败（无单一更新源能整套"
+                 "下齐 11 文件），仍用 " + local)
+         return
+-    for name, data in staged.items():
+-        tmp = os.path.join(ROOT, name + ".upd")
+-        with open(tmp, "wb") as f:
+-            f.write(data)
+-        os.replace(tmp, os.path.join(ROOT, name))
++    # Cue seq1760: per-file replace is not atomic as a SET.
++    # Mitigation: back up every current file first, replace
++    # VERSION strictly LAST (a crash mid-set leaves the old
++    # VERSION, so next start re-downloads and repairs the
++    # whole set), and roll back from backups on any error.
++    _order = [n for n in UPDATE_FILES if n != "VERSION"] + ["VERSION"]
++    _backups = {}
++    try:
++        for name in _order:
++            cur = os.path.join(ROOT, name)
++            if os.path.exists(cur):
++                with open(cur, "rb") as f:
++                    _backups[name] = f.read()
++        for name in _order:
++            tmp = os.path.join(ROOT, name + ".upd")
++            with open(tmp, "wb") as f:
++                f.write(staged[name])
++            os.replace(tmp, os.path.join(ROOT, name))
++    except Exception as e:
++        for name, data in _backups.items():
++            try:
++                tmp = os.path.join(ROOT, name + ".upd")
++                with open(tmp, "wb") as f:
++                    f.write(data)
++                os.replace(tmp, os.path.join(ROOT, name))
++            except Exception:
++                pass
++        UPDATE_STATUS.update(state="fail",
++            msg="新版 " + remote + " 替换失败已回滚（" + repr(e)
++                + "），仍用 " + local)
++        return
+     UPDATE_STATUS.update(state="done",
+         msg="⚠ 新版 " + remote + " 已整套下载完成，必须关掉 exe "
+             "再双击重启才生效（当前运行的仍是旧版 " + local + "）")
+--- providers.py.bak-20261226-pre-fast15	2026-12-26 04:39:52.533749676 +0000
++++ providers.py	2026-12-26 04:52:10.431964712 +0000
+@@ -100,13 +100,64 @@
+     return f"{u.scheme}://{u.hostname}:{u.port or ''}".rstrip(":")
+ 
+ 
++class _TunnelResponse:
++    """Minimal urlopen-response shim for the socks5 path: read(),
++    headers.get_content_type(), context manager. HTTPError raised
++    by caller-visible status in _urlopen, mirroring urllib."""
++    def __init__(self, status, headers, body):
++        self.status = status
++        self._body = body
++        self.headers = headers
++    def read(self, *a):
++        return self._body
++    def __enter__(self):
++        return self
++    def __exit__(self, *a):
++        return False
++
++
+ def _urlopen(req, timeout):
+     """urlopen with the explicit proxy above (CF and other urllib
+-    callers). No proxy -> plain urlopen (system default)."""
++    callers). No proxy -> plain urlopen (system default).
++    Pickle seq1757: urllib ProxyHandler does NOT speak socks5 --
++    handing it a socks5:// proxy silently breaks CF/DETR for
++    users whose proxy is socks5. Route socks5/socks5h through
++    the raw tunnel (_proxy_tunnel + TLS + http.client) instead."""
+     host = urlparse(req.full_url).hostname
+     proxy = resolve_proxy(host)
+     if not proxy:
+-        return urllib.request.urlopen(req, timeout=timeout)
++        # Cue seq1760: plain urlopen implicitly uses system/
++        # env proxies, so PHOTO_FIVE_PROXY=none did NOT force
++        # direct on this path. Empty ProxyHandler = direct.
++        opener = urllib.request.build_opener(
++            urllib.request.ProxyHandler({}))
++        return opener.open(req, timeout=timeout)
++    scheme = urlparse(proxy).scheme.lower()
++    if scheme in ("socks5", "socks5h"):
++        u = urlparse(req.full_url)
++        if u.scheme != "https":
++            raise ProviderError(
++                f"socks5 proxy path supports https only: {u.scheme}")
++        sock = _tls_connect(host, u.port or 443,
++                            min(timeout, 10.0), proxy)
++        sock.settimeout(timeout)
++        conn = http.client.HTTPSConnection(host, timeout=timeout)
++        conn.sock = sock
++        path = u.path + (("?" + u.query) if u.query else "")
++        headers = {k: v for k, v in req.header_items()}
++        try:
++            conn.request(req.get_method(), path, body=req.data,
++                         headers=headers)
++            r = conn.getresponse()
++            body = r.read()
++            status, hdrs = r.status, r.headers
++        finally:
++            conn.close()
++        if status >= 400:
++            raise urllib.error.HTTPError(
++                req.full_url, status, "socks5 tunnel HTTP error",
++                hdrs, io.BytesIO(body))
++        return _TunnelResponse(status, hdrs, body)
+     opener = urllib.request.build_opener(
+         urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+     return opener.open(req, timeout=timeout)
+@@ -383,17 +434,18 @@
+         tiles = [(0, 0, W, H), (0, int(H * 0.30), W, int(H * 0.80))]
+         # Tiles in parallel (2026-12-26 speed): two serial CF
+         # calls with 60s timeouts sat in front of every job.
+-        # Parallel + 20s cap bounds the pre-check at ~one call.
++        # Parallel + 10s cap bounds the pre-check at ~one call
++        # (.15 fastest: 768px/q80 tiles, DETR needs no more).
+         def _tile(tile):
+             x0, y0, x1, y1 = tile
+             crop = img.crop((x0, y0, x1, y1)).convert("RGB")
+-            scale = min(1.0, 1024 / max(crop.size))
++            scale = min(1.0, 768 / max(crop.size))
+             if scale < 1.0:
+                 crop = crop.resize((max(16, int(crop.width * scale)),
+                                     max(16, int(crop.height * scale))),
+                                    Image.LANCZOS)
+             buf = io.BytesIO()
+-            crop.save(buf, "JPEG", quality=85)
++            crop.save(buf, "JPEG", quality=80)
+             body = json.dumps({"image": list(buf.getvalue())}).encode()
+             req = urllib.request.Request(
+                 f"https://api.cloudflare.com/client/v4/accounts/"
+@@ -402,7 +454,7 @@
+                 headers={"Authorization": "Bearer " + self.token,
+                          "Content-Type": "application/json"})
+             try:
+-                with _urlopen(req, timeout=20) as r:
++                with _urlopen(req, timeout=10) as r:
+                     j = json.loads(r.read().decode("utf-8", "replace"))
+             except urllib.error.HTTPError as e:
+                 raise ProviderError(
+@@ -478,6 +530,26 @@
+             headers={"Authorization": "Bearer " + self.token,
+                      "Content-Type": f"multipart/form-data; boundary={boundary}"})
+         _t0 = time.monotonic()
++        def _finish(img):
++            # Cue seq1760: requesting 1024 is not enforcing it;
++            # CF may return smaller. Normalise long edge to
++            # exactly 1024 so fallback size is a guarantee.
++            if max(img.size) != 1024:
++                sc = 1024 / max(img.size)
++                img = img.resize(
++                    (max(16, round(img.size[0] * sc)),
++                     max(16, round(img.size[1] * sc))),
++                    Image.LANCZOS)
++            self.last_diag = {
++                "provider": "cloudflare",
++                "endpoint": "api.cloudflare.com",
++                "connect_ms": None,
++                "gen_ms": int((time.monotonic() - _t0) * 1000),
++                "proxy": proxy_display(
++                    resolve_proxy("api.cloudflare.com")),
++                "requested_out": [out_w, out_h],
++                "out": list(img.size)}
++            return img
+         try:
+             with _urlopen(req, timeout=self.timeout) as r:
+                 data = r.read()
+@@ -497,15 +569,7 @@
+                 if b64:
+                     img = Image.open(io.BytesIO(
+                         base64.b64decode(b64))).convert("RGB")
+-                    self.last_diag = {
+-                        "provider": "cloudflare",
+-                        "endpoint": "api.cloudflare.com",
+-                        "connect_ms": None,
+-                        "gen_ms": int((time.monotonic() - _t0) * 1000),
+-                        "proxy": proxy_display(
+-                            resolve_proxy("api.cloudflare.com")),
+-                        "out": list(img.size)}
+-                    return img
++                    return _finish(img)
+                 raise ProviderError(f"Cloudflare JSON no image: {str(j)[:300]}")
+             except ProviderError:
+                 raise
+@@ -515,13 +579,7 @@
+             img = Image.open(io.BytesIO(data)).convert("RGB")
+         except Exception:
+             raise ProviderError(f"Cloudflare non-image response: {data[:200]!r}")
+-        self.last_diag = {
+-            "provider": "cloudflare", "endpoint": "api.cloudflare.com",
+-            "connect_ms": None,
+-            "gen_ms": int((time.monotonic() - _t0) * 1000),
+-            "proxy": proxy_display(resolve_proxy("api.cloudflare.com")),
+-            "out": list(img.size)}
+-        return img
++        return _finish(img)
+ 
+ 
+ 
+@@ -685,7 +743,9 @@
+ 
+     # Multi-key pool (2026-12-25): AGNES_API_KEYS=k1,k2,... or
+     # AGNES_API_KEY + AGNES_API_KEY_2..9 (env or .env). Five slots
+-    # spread across keys, per-key concurrency capped (default 2,
++    # spread across keys, per-key concurrency capped (default 3
++    # since .15 fastest: 5 slots + early hedges must not queue
++    # behind the semaphore; 429 stops hedging batch-wide,
+     # AGNES_PER_KEY_CONCURRENCY), 429 rotates to the next key.
+     _sems = {}
+     _sems_lock = threading.Lock()
+@@ -695,13 +755,58 @@
+     # instead of re-probing per slot. Keyed by proxy route.
+     _endpoint_cache = None
+     _endpoint_lock = threading.Lock()
++    # Keep-alive pool (.15 fastest): TLS handshake per call was
++    # pure overhead on every slot/hedge/clean. Successful
++    # connections return here keyed by host; checkout reuses.
++    _conn_pool = {}
++    _conn_pool_lock = threading.Lock()
++
++    @classmethod
++    def _pool_put(cls, host, conn):
++        with cls._conn_pool_lock:
++            lst = cls._conn_pool.setdefault(host, [])
++            if len(lst) < 12:
++                lst.append(conn)
++                return
++        try:
++            conn.close()
++        except Exception:
++            pass
++
++    @classmethod
++    def _pool_get(cls, host):
++        with cls._conn_pool_lock:
++            lst = cls._conn_pool.get(host) or []
++            while lst:
++                conn = lst.pop()
++                if conn.sock is not None:
++                    return conn
++        return None
++
++    @classmethod
++    def warm_endpoint(cls):
++        """Background warm-up: race endpoints + park the winning
++        TLS connection in the pool so slot1/clean skip probe and
++        handshake. Best-effort, never raises."""
++        try:
++            prov = cls(timeout=55)
++            if not prov.available():
++                return
++            base, sock, _ms, _proxy = prov._pick_endpoint()
++            if sock is not None:
++                host = urlparse(base).hostname
++                conn = http.client.HTTPSConnection(host, timeout=55)
++                conn.sock = sock
++                cls._pool_put(host, conn)
++        except Exception:
++            pass
+ 
+     @classmethod
+     def _sem(cls, key):
+         with cls._sems_lock:
+             if key not in cls._sems:
+                 cap = max(1, int(os.environ.get(
+-                    "AGNES_PER_KEY_CONCURRENCY", "2")))
++                    "AGNES_PER_KEY_CONCURRENCY", "3")))
+                 cls._sems[key] = threading.Semaphore(cap)
+             return cls._sems[key]
+ 
+@@ -805,23 +910,23 @@
+         # (measured 2026-12-26). Clean step goes through this same
+         # edit path, so it is capped too. Cloudflare fallback is
+         # already <=1024 output / <512 input, aligned as-is.
+-        # Upload downscale aligned to the 1K tier: cap at
+-        # 1280px/q85 instead of sending a ~1MB 2400px data URI
++        # Upload downscale (.15 fastest): cap at 1024px/q80
++        # (was 1280/q85) instead of sending a ~1MB 2400px data URI
+         # per call on the user's uplink. Honest caliber (Cue
+         # seq1728): this DOES reduce input detail fed to the
+         # model; what is unchanged is the output spec -- and
+         # that spec itself changed by owner decision to the 1K
+         # cap above. Do not claim "quality unchanged".
+         up = base_img
+-        if max(w, h) > 1280:
+-            s = 1280 / max(w, h)
++        if max(w, h) > 1024:
++            s = 1024 / max(w, h)
+             up = base_img.resize((max(16, int(w * s)),
+                                   max(16, int(h * s))), Image.LANCZOS)
+         body = json.dumps({
+             "model": self.model, "prompt": prompt,
+             "size": "1K",
+             "ratio": f"{ratio[0]}:{ratio[1]}",
+-            "extra_body": {"image": [_img_to_data_uri(up, quality=85)]},
++            "extra_body": {"image": [_img_to_data_uri(up, quality=80)]},
+         }).encode()
+         # Connect/read split + endpoint race (2026-12-26, user
+         # .13 screenshot: every slot 80-90s, WinError 10060 ->
+@@ -837,18 +942,35 @@
+         # failure therefore surfaces in <=~6s and the caller
+         # falls back / circuit-breaks instead of stacking
+         # 35s-hedge + second connect timeout.
+-        last_connect_err = None
+-        for attempt in range(2):
+-            base, sock, connect_ms, proxy = self._pick_endpoint()
+-            host = urlparse(base).hostname
+-            path = urlparse(base).path + "/images/generations"
+-            if sock is None:
++        base, sock, connect_ms, proxy = self._pick_endpoint()
++        host = urlparse(base).hostname
++        path = urlparse(base).path + "/images/generations"
++        # Keep-alive checkout (.15): reuse a pooled TLS conn when
++        # the probe did not hand us a fresh socket. A pooled conn
++        # may be stale (server idle-closed): one fresh retry.
++        conn = None
++        pooled = False
++        if sock is not None:
++            sock.settimeout(self.timeout)
++            conn = http.client.HTTPSConnection(host, timeout=self.timeout)
++            conn.sock = sock
++        else:
++            conn = self._pool_get(host)
++            pooled = conn is not None
++            if conn is not None:
++                conn.timeout = self.timeout
++                if conn.sock is not None:
++                    conn.sock.settimeout(self.timeout)
++                connect_ms = 0
++        t_g = time.monotonic()
++        raw_resp = status = None
++        for _try in range(2):
++            if conn is None:
+                 t_c = time.monotonic()
+                 try:
+                     sock = _tls_connect(host, 443,
+                                         self.connect_timeout, proxy)
+                 except Exception as e:
+-                    last_connect_err = e
+                     self._invalidate_endpoint(base)
+                     self.last_diag = {
+                         "provider": "agnes", "endpoint": host,
+@@ -856,36 +978,46 @@
+                         "gen_ms": None,
+                         "proxy": proxy_display(proxy),
+                         "error": f"connect: {e}"}
+-                    if attempt == 0:
+-                        continue  # re-probe: the other endpoint may work
+                     raise ProviderError(
+                         f"Agnes connect failed ({host} via "
+                         f"{proxy_display(proxy)}): {e}",
+                         retryable=True, kind="connect")
+                 connect_ms = int((time.monotonic() - t_c) * 1000)
+-            break
+-        sock.settimeout(self.timeout)  # read/generation budget
+-        conn = http.client.HTTPSConnection(host, timeout=self.timeout)
+-        conn.sock = sock
+-        t_g = time.monotonic()
+-        try:
+-            conn.request("POST", path, body=body, headers={
+-                "Content-Type": "application/json",
+-                "Authorization": "Bearer " + key})
+-            r = conn.getresponse()
+-            raw_resp = r.read()
+-            status = r.status
+-        except Exception as e:
+-            self.last_diag = {
+-                "provider": "agnes", "endpoint": host,
+-                "connect_ms": connect_ms,
+-                "gen_ms": int((time.monotonic() - t_g) * 1000),
+-                "proxy": proxy_display(proxy),
+-                "error": f"read: {e}"}
+-            raise ProviderError(f"Agnes network: {e}",
+-                                retryable=True, kind="read")
+-        finally:
+-            conn.close()
++                sock.settimeout(self.timeout)
++                conn = http.client.HTTPSConnection(
++                    host, timeout=self.timeout)
++                conn.sock = sock
++                pooled = False
++            try:
++                conn.request("POST", path, body=body, headers={
++                    "Content-Type": "application/json",
++                    "Authorization": "Bearer " + key})
++                r = conn.getresponse()
++                raw_resp = r.read()
++                status = r.status
++                if getattr(r, "will_close", True):
++                    conn.close()
++                else:
++                    self._pool_put(host, conn)
++                conn = None
++                break
++            except Exception as e:
++                try:
++                    conn.close()
++                except Exception:
++                    pass
++                conn = None
++                if pooled and _try == 0:
++                    pooled = False
++                    continue  # stale pooled conn: fresh retry once
++                self.last_diag = {
++                    "provider": "agnes", "endpoint": host,
++                    "connect_ms": connect_ms,
++                    "gen_ms": int((time.monotonic() - t_g) * 1000),
++                    "proxy": proxy_display(proxy),
++                    "error": f"read: {e}"}
++                raise ProviderError(f"Agnes network: {e}",
++                                    retryable=True, kind="read")
+         gen_ms = int((time.monotonic() - t_g) * 1000)
+         self.last_diag = {
+             "provider": "agnes", "endpoint": host,
+@@ -934,14 +1066,19 @@
+         circuit-breaks), negative-cached for 120s. The probe lock
+         serializes the five concurrent first slots into one race.
+         """
+-        proxy = resolve_proxy(urlparse(self.bases[0]).hostname)
+-        route = proxy_display(proxy)
++        # NO_PROXY is per-host (Pickle seq1757): .com may bypass
++        # while .cn needs the proxy or vice versa. Resolve each
++        # endpoint's own route; cache key covers both.
++        proxies = {b: resolve_proxy(urlparse(b).hostname)
++                   for b in self.bases}
++        route = "|".join(proxy_display(proxies[b]) for b in self.bases)
+         with AgnesProvider._endpoint_lock:
+             c = AgnesProvider._endpoint_cache
+             if c and c.get("route") == route:
+                 age = time.monotonic() - c["ts"]
+                 if c["ok"] and age < 1800:
+-                    return c["base"], None, c["connect_ms"], proxy
++                    return (c["base"], None, c["connect_ms"],
++                            proxies[c["base"]])
+                 if not c["ok"] and age < 120:
+                     raise ProviderError(
+                         f"Agnes endpoints unreachable (cached probe, "
+@@ -957,7 +1094,8 @@
+                 t0 = time.monotonic()
+                 try:
+                     sock = _tls_connect(host, 443,
+-                                        self.probe_timeout, proxy)
++                                        self.probe_timeout,
++                                        proxies[base])
+                 except Exception as e:
+                     with lock:
+                         results[base] = (None, None, e)
+@@ -1008,9 +1146,10 @@
+                     "ok": True, "base": winner, "route": route,
+                     "ts": time.monotonic(), "connect_ms": ms}
+                 print(f"[agnes] probe winner="
+-                      f"{urlparse(winner).hostname} via {route} "
++                      f"{urlparse(winner).hostname} via "
++                      f"{proxy_display(proxies[winner])} "
+                       f"connect_ms={ms}", file=sys.stderr)
+-                return winner, sock, ms, proxy
++                return winner, sock, ms, proxies[winner]
+ 
+ 
+ def get_provider(name=None):
+--- error_rules.py.bak-20261226-pre-fast15	2026-12-26 04:57:59.228244509 +0000
++++ error_rules.py	2026-12-26 05:00:55.417196121 +0000
+@@ -291,6 +291,14 @@
+         cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+     if cascade.empty():
+         return []
++    # .15 fastest: Haar on a 2400px original per slot was a
++    # multi-second CPU tax x5 parallel. Boxes are normalised,
++    # so detecting at <=1280px long edge keeps coordinates.
++    if max(img.size) > 1280:
++        _sc = 1280 / max(img.size)
++        img = img.resize((max(16, round(img.size[0] * _sc)),
++                          max(16, round(img.size[1] * _sc))),
++                         Image.LANCZOS)
+     grey = cv2.cvtColor(np.asarray(img.convert("RGB")),
+                         cv2.COLOR_RGB2GRAY)
+     ms = max(24, int(img.size[1] * 0.03))
+--- README.md.bak-20261226-pre-fast15	2026-12-26 04:39:52.539986761 +0000
++++ README.md	2026-12-26 04:56:41.584335402 +0000
+@@ -175,3 +175,27 @@
+ 4. Cloudflare 已实测（见上表）；neurons 实际扣费未查 dashboard。即梦免费体验需登录，未试（涉及登录停报）。
+ 5. 底图样本为 workspace 内生成图（`imagine_media/`），非真实拍摄原图；
+    真实底图效果以主人上传为准。
++
++## 自动更新（Pickle seq1757 补记）
++
++启动时后台查 5 个更新源（jsdelivr/fastly/gcore/statically/raw）的
++`VERSION`，取最新；有新版则从**单一源**整套下载 11 文件
++（app/providers/pipeline/fusion_v3/shots_v4/error_rules/hedge/
++lockback/scene_check/README/VERSION），校验 staged VERSION 与
++公告版本一致且全部 .py 可编译后才逐个原子替换，防 CDN 缓存
++不同步拼出混版。页面顶部显示更新状态，失败不静默。下载完成
++**必须关掉 exe 再双击重启**才生效；更新不阻塞生成，刚重开就
++拖图跑的可能仍是旧版，看页面版本号确认。
++
++## 最快档（.15，2026-12-26 主人令「只要快」）
++
++Agnes 1K 主力（小档 512/768/0.5K 实测 HTTP 500 不可用）；
++槽内竞速：Cloudflare t0 先发、Agnes +6s 对冲、Agnes 跨
++key 重复 +16s，先到先用（CF 单张实测 4.3–5.1s、五并发
++整组 7.7s vs Agnes 单张 16.4s；质量弱于 Agnes：输入
++<512、过饱和偏软，烧 CF 约 91 张/日额度≈18 组/日，额度
++耗尽后 Agnes 对冲路径接管）；clean 与五槽投机并行（原人残留闸
++自动重抽、重抽用 clean 底图），DETR 确认有人时跳过 seg
++预检；上传 1024/q80、每 key 并发 3、连接池 keep-alive +
++启动预热、正脸闸各槽并行、首张/整组计时在出图时记录。
++底线不变：五张能出、构图闸、正脸闸常开。
