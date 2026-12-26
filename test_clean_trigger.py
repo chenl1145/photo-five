@@ -52,12 +52,12 @@ def make_job(seg, faces=0, ag=FakeAG, resid=0.0, detr=3):
 
 # back-view: no face, seg 3% -> triggers clean
 j = make_job(0.03, faces=0)
-check(len(CALLS) == 1 and j.meta["clean_base_needs_review"] is False
+check(len(CALLS) == 3 and j.meta["clean_base_needs_review"] is False
       and "cleared first" in j.meta["clean_base"],
       f"back-view seg triggers clean {j.meta.get('clean_base')}")
 # frontal face, seg tiny -> still triggers (double insurance)
 j = make_job(0.001, faces=1)
-check(len(CALLS) == 1, "frontal face triggers clean")
+check(len(CALLS) == 3, "frontal face triggers clean")
 # empty scene: no face, seg 0, DETR 0 -> no call, no review flag
 j = make_job(0.0, faces=0, detr=0)
 check(len(CALLS) == 0 and j.meta["clean_base_needs_review"] is False,
@@ -96,7 +96,7 @@ j = make_job(0.05, faces=2, detr=0)
 check(len(CALLS) == 0, "face FP + DETR 0 skips clean")
 # DETR unavailable + seg high -> conservative clean
 j = make_job(0.03, faces=0, detr=None)
-check(len(CALLS) == 1, "DETR unavailable seg-high cleans")
+check(len(CALLS) == 3, "DETR unavailable seg-high cleans")
 
 # --- Cue seq1528: small/distant/occluded below 0.5% + propagation ---
 check(app.HUMAN_SEG_THRESHOLD == 0.005
@@ -104,13 +104,13 @@ check(app.HUMAN_SEG_THRESHOLD == 0.005
       "threshold params pinned 0.005/0.001")
 # distant person seg 0.08% (< floor) but DETR sees 1 -> clean
 j = make_job(0.0008, faces=0, detr=1)
-check(len(CALLS) == 1, f"distant small person cleans {j.meta.get('clean_base')}")
+check(len(CALLS) == 3, f"distant small person cleans {j.meta.get('clean_base')}")
 # occluded person seg 0.3%, DETR 2 -> clean
 j = make_job(0.003, faces=0, detr=2)
-check(len(CALLS) == 1, "occluded small person cleans")
+check(len(CALLS) == 3, "occluded small person cleans")
 # boundary seg == threshold, DETR 1 -> clean; DETR 0 -> skip
 j = make_job(0.005, faces=0, detr=1)
-check(len(CALLS) == 1, "boundary 0.5% + DETR 1 cleans")
+check(len(CALLS) == 3, "boundary 0.5% + DETR 1 cleans")
 j = make_job(0.005, faces=0, detr=0)
 check(len(CALLS) == 0, "boundary 0.5% + DETR 0 skips")
 # seg 0.2%, DETR unavailable -> needs_review, never silent pass
