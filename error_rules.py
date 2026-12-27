@@ -317,7 +317,8 @@ def _iou(a, b):
 
 
 def gate_slot(img, base=None, mode="locked", metrics_out=None,
-              shot_name="", original=None, expected_long=1024):
+              shot_name="", original=None, expected_long=1024,
+              weather=None):
     """Return list of failed auto-gate ids (empty = pass).
 
     composition_gate is locked-only (Pickle seq1403): multi and
@@ -375,7 +376,12 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
     if base is not None:
         b = _arr(base.resize((w, h), Image.LANCZOS))
         bv, iv = _lap_var(b.mean(axis=2)), _lap_var(gray)
-        if bv > 50 and iv < bv * 0.18:
+        # low-light weathers naturally lose texture (hard5:
+        # indoor dim/night false-fired); only judge smear
+        # in daylight-class weathers
+        if bv > 50 and iv < bv * 0.18 and weather not in (
+                "night", "fog", "blue_hour", "dim_closing",
+                "night_lamp", "warm_lamp"):
             fails.append("vegetation_oil_smear")
         # aspect distortion
         if abs((w / h) - (base.size[0] / base.size[1])) / (base.size[0] / base.size[1]) > 0.22:

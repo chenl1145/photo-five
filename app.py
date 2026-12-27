@@ -903,7 +903,9 @@ _WEATHER_POOL_OUT = [
     ("night", "NIGHT: dark night sky if visible, scene lit "
      "only by its own lamps/signs/windows with warm pools of "
      "light and deep shadow between, high contrast, cool "
-     "dark ambient, dry ground, phone night grain"),
+     "dark ambient, dry ground, phone night grain, but "
+     "shadow detail still readable -- never crushed to "
+     "pure black, practical lights keep the scene legible"),
     ("overcast", "OVERCAST: uniform pale grey clouded sky if "
      "visible, even diffuse shadowless daylight, muted "
      "desaturated colours, neutral-cool temperature, dry "
@@ -923,7 +925,8 @@ _WEATHER_POOL_IN = [
      "off, cool desaturated palette, shadowless even light"),
     ("dim_closing", "DIM CLOSING TIME: most lights low/off, "
      "one or two warm pools left, deep soft shadow in "
-     "corners, quiet end-of-day mood, low overall exposure"),
+     "corners, quiet end-of-day mood, low overall exposure "
+     "but detail readable, never crushed pure black"),
     ("golden_window", "GOLDEN WINDOW LIGHT: low warm sunlight "
      "streaming through existing windows, long warm patches "
      "and shadows across floor/furniture, amber rim light, "
@@ -934,7 +937,8 @@ _WEATHER_POOL_IN = [
      "lamps off"),
     ("night_lamp", "NIGHT LAMPS: dark outside existing "
      "windows, warm lamp pools inside against dark blue-grey "
-     "shadow, high warm/cool contrast, phone night grain"),
+     "shadow, high warm/cool contrast, phone night grain, "
+     "shadow detail readable, never crushed pure black"),
     ("mixed_lamp_daylight", "MIXED LIGHT: cool window daylight "
      "on one side, warm lamps on the other, visible warm/cool "
      "split across the room, both sources reflected in "
@@ -1090,6 +1094,14 @@ _MERGED_COMMON = (
     "objects visible in the new frame keep their identity "
     "(they may be cropped or out of frame from the new "
     "viewpoint, never swapped for a different object). "
+    "Foreground surface type matches the reference: water "
+    "stays water to the same edge (never invent beach, "
+    "shore, sandbar, bench or posts that are not in the "
+    "reference), pavement stays pavement. High viewpoint "
+    "over a floor/plaza: people on that floor far below "
+    "are SMALL (under 12% of frame height), feet on the "
+    "floor plane, never a giant figure floating in "
+    "mid-air foreground. "
     "EXCEPTION -- movable things are NOT fixed identity: "
     "vehicles (cars, e-bikes, bicycles, buses), animals and "
     "original people must NOT stay the same in the same "
@@ -1854,7 +1866,9 @@ def _validate_plan(raw):
                 "person": False, "count": 0, "zone": None,
                 "action": "none", "who": None, "surface": None,
                 "position": None, "scale": None})
-        clean_slots.append(s + lock)
+        clean_slots.append(
+            s.replace('backpack', 'shoulder bag')
+            .replace('Backpack', 'Shoulder bag') + lock)
     if len(set(clean_slots)) < 5:
         # Duplicate sentences: replace dupes with safe lights
         # variants instead of discarding the whole plan (.34).
@@ -1882,8 +1896,10 @@ def _validate_plan(raw):
         "stand_zones": list(zones.values()),
         "forbid_zones": forbid_zones,
         "placements": placements,
-        "add_ok": _plan_clean_list(raw.get("add_ok"), 5,
-                                  ban=_SURFACE_BAN),
+        "add_ok": [a for a in _plan_clean_list(
+            raw.get("add_ok"), 5, ban=_SURFACE_BAN)
+            if "背包" not in a
+            and "backpack" not in a.lower()],
         "remove_ok": _plan_clean_list(
             raw.get("remove_ok"), 4,
             ban=_REMOVE_BAN + tuple(
@@ -2875,8 +2891,9 @@ class FusionJob:
                     _traffic_ok = any(
                         k in _txt for k in
                         ("马路", "街道", "车道", "停车", "汽车",
-                         "车辆", "公路", "路口", "road",
-                         "street", "car"))
+                         "车辆", "公路", "路口", "道路",
+                         "人行横道", "交通灯", "街口",
+                         "road", "street", "car"))
             if _traffic_ok:
                 locks += (f" {_TRAFFIC_LOCKS[i % len(_TRAFFIC_LOCKS)]}.")
             else:
@@ -3552,7 +3569,8 @@ class FusionJob:
                         metrics_out=_metrics, shot_name=name,
                         original=getattr(self, "orig", None),
                         expected_long=(768 if slot.get("provider")
-                                       == "cloudflare" else 1024))
+                                       == "cloudflare" else 1024),
+                        weather=self._slot_weather(i))
                 except Exception as e:  # noqa: BLE001
                     slot["gate_fails"] = [f"gate_error:{e}"]
                 # Metrics persist pass or fail (seq1457 P0).
