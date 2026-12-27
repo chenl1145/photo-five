@@ -1854,10 +1854,12 @@ def _validate_plan(raw):
                 "floor": zone.get("floor", 1),
                 "anchors": zone.get("anchors", "")})
         else:
-            lock = (" Placement lock: ZERO people in this shot "
-                    "-- nobody in foreground, midground or far "
-                    "background, no distant pedestrians, no "
-                    "riders, no silhouettes")
+            lock = (" Placement lock: EMPTY SCENE, ZERO "
+                    "people in this shot -- nobody in "
+                    "foreground, midground or far background, "
+                    "no distant pedestrians, no riders, no "
+                    "silhouettes, no faces in windows; the "
+                    "place itself is the subject")
             if forbid_surfaces:
                 lock += ("; never place anything on "
                          + " or ".join(forbid_surfaces))
@@ -2215,8 +2217,12 @@ _REVIEW_PROMPT = (
     "this scene's function (unrelated profession/prop/"
     "activity, random people in a private/small space), or a "
     "group is incoherent/cloned/posing, or clearly more "
-    "people than intended in the hint. No people intended/"
-    "added: na. "
+    "people than intended in the hint. Count only people: "
+    "ignore animals/birds/cats entirely. A few tiny distant "
+    "background passers-by do not count as over-count, but "
+    "one extra FOREGROUND/midground person still FAILs. "
+    "na ONLY when intended count is 0 AND image 2 has no "
+    "people at all; intended 0 with people present = FAIL. "
     "10. traffic: FAIL if a vehicle/boat from image 1 (same "
     "colour/model) is still in the same position in image 2 "
     "-- vehicles are movable and must change/disappear "

@@ -440,5 +440,13 @@ check(app._traffic_keyword_ok(
     {"scene": "无道路但有马路", "elements": [], "add_ok": []}),
     "finditer: second keyword hit after negation")
 
+check("ignore animals/birds" in app._REVIEW_PROMPT
+      and "extra FOREGROUND" in app._REVIEW_PROMPT
+      and "intended 0 with people present = FAIL"
+      in app._REVIEW_PROMPT,
+      "people_fit: animals ignored, fg boundary, na tightened")
+check("EMPTY SCENE, ZERO" in app._validate_plan(PLAN)["slots"][1],
+      "count=0 empty-scene lock")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
