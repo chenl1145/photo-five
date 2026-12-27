@@ -1900,7 +1900,8 @@ def _validate_plan(raw):
         "add_ok": [a for a in _plan_clean_list(
             raw.get("add_ok"), 5, ban=_SURFACE_BAN)
             if "背包" not in a
-            and "backpack" not in a.lower()],
+            and "backpack" not in a.lower()
+            and "daypack" not in a.lower()],
         "remove_ok": _plan_clean_list(
             raw.get("remove_ok"), 4,
             ban=_REMOVE_BAN + tuple(
@@ -2415,6 +2416,29 @@ _INDOOR_COMMON_MULTI = (
 )
 
 
+_TRAFFIC_KW = ("马路", "街道", "车道", "停车", "汽车", "车辆",
+               "公路", "路口", "道路", "人行横道", "交通灯",
+               "街口", "road", "street", "car")
+
+
+def _traffic_keyword_ok(plan):
+    """QA180: keyword fallback when has_road/has_vehicles are
+    None. Scan scene/elements/add_ok only (remove_ok names
+    what to delete), negation prefix must not hit."""
+    txt = " ".join([str(plan.get("scene", ""))]
+                   + list(plan.get("elements") or [])
+                   + list(plan.get("add_ok") or [])).lower()
+    for k in _TRAFFIC_KW:
+        p = txt.find(k)
+        while p >= 0:
+            if not any(n in txt[max(0, p - 3):p]
+                       for n in ("无", "没", "不", "非",
+                                 "no ", "not ")):
+                return True
+            p = txt.find(k, p + 1)
+    return False
+
+
 class FusionJob:
     def __init__(self, job_id, workdir, mode="merged", gates_enabled=True,
                  speed_tier="quality", plan_enabled=True):
@@ -2891,27 +2915,7 @@ class FusionJob:
                     _traffic_ok = True
                 elif plan.get("has_road") is None and \
                         plan.get("has_vehicles") is None:
-                    _txt = " ".join(
-                        [str(plan.get("scene", ""))]
-                        + list(plan.get("elements") or [])
-                        + list(plan.get("add_ok") or [])
-                        + list(plan.get("remove_ok") or []))
-                    def _khit(k):
-                        _p = _txt.find(k)
-                        while _p >= 0:
-                            if not any(
-                                    n in _txt[max(0, _p - 3):_p]
-                                    for n in ("无", "没", "不",
-                                              "非")):
-                                return True
-                            _p = _txt.find(k, _p + 1)
-                        return False
-                    _traffic_ok = any(
-                        _khit(k) for k in
-                        ("马路", "街道", "车道", "停车", "汽车",
-                         "车辆", "公路", "路口", "道路",
-                         "人行横道", "交通灯", "街口",
-                         "road", "street", "car"))
+                    _traffic_ok = _traffic_keyword_ok(plan)
             if _traffic_ok:
                 locks += (f" {_TRAFFIC_LOCKS[i % len(_TRAFFIC_LOCKS)]}.")
             else:
