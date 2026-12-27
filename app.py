@@ -1093,7 +1093,8 @@ _MERGED_COMMON = (
     "EXCEPTION -- movable things are NOT fixed identity: "
     "vehicles (cars, e-bikes, bicycles, buses), animals and "
     "original people must NOT stay the same in the same "
-    "place; traffic follows the TRAFFIC LOCK below (original "
+    "place; traffic follows the TRAFFIC LOCK below when "
+    "present (original "
     "vehicles removed or replaced by different everyday "
     "vehicles in different positions/colours, plates "
     "unreadable). "
@@ -1185,6 +1186,9 @@ _PLAN_PROMPT = (
     '"env": "indoor"|"outdoor"|"semi" (semi = covered porch / '
     "greenhouse / station canopy), "
     '"scene": short Chinese scene name, '
+    '"has_road": bool (a road/street/parking area vehicles '
+    'could use is visible), "has_vehicles": bool (any '
+    'car/e-bike/bicycle/bus visible), '
     '"light": short Chinese current light, '
     '"base_weather": the reference photo weather/light class, '
     "EXACTLY one of: outdoor/semi clear_morning|midday|"
@@ -1868,6 +1872,10 @@ def _validate_plan(raw):
         "base_weather": base_weather,
         "base_weather_unknown": base_weather_unknown,
         "weathers": _assign_weathers(env, base_weather),
+        "has_road": raw.get("has_road")
+        if isinstance(raw.get("has_road"), bool) else None,
+        "has_vehicles": raw.get("has_vehicles")
+        if isinstance(raw.get("has_vehicles"), bool) else None,
         "scene": str(raw.get("scene", ""))[:40],
         "light": str(raw.get("light", ""))[:40],
         "elements": elements,
@@ -2189,7 +2197,7 @@ _REVIEW_PROMPT = (
     "between shots. Different vehicles/positions/colours, "
     "empty road, or no vehicles in image 1: pass/na. "
     "No person/item added: support/water/scale/floor/"
-    "people_fit = na; still check 4, 5 and 8. Only clear "
+    "people_fit = na; still check 4, 5, 8 and 10. Only clear "
     "violations are fail; if unsure "
     "use uncertain, do not guess. Reply ONLY one JSON object: "
     '{{"env_seen":"indoor|outdoor|semi|unknown","people":0,'
@@ -2848,9 +2856,34 @@ class FusionJob:
             locks += (" Indoor room: move within the same "
                       "room only, layout unchanged.")
         if env != "indoor":
-            locks += (f" {_TRAFFIC_LOCKS[i]}. If the "
-                      "reference has no road/vehicles, ignore "
-                      "vehicles and keep the scene as is.")
+            # QA179: vehicle-adding locks only when the plan
+            # saw a road/vehicles (keyword fallback for old
+            # plans); no-road scenes (stairs/canal/torii)
+            # get removal-only, never an injected car.
+            _traffic_ok = False
+            if plan:
+                if plan.get("has_road") or \
+                        plan.get("has_vehicles"):
+                    _traffic_ok = True
+                elif plan.get("has_road") is None and \
+                        plan.get("has_vehicles") is None:
+                    _txt = " ".join(
+                        [str(plan.get("scene", ""))]
+                        + list(plan.get("elements") or [])
+                        + list(plan.get("add_ok") or [])
+                        + list(plan.get("remove_ok") or []))
+                    _traffic_ok = any(
+                        k in _txt for k in
+                        ("马路", "街道", "车道", "停车", "汽车",
+                         "车辆", "公路", "路口", "road",
+                         "street", "car"))
+            if _traffic_ok:
+                locks += (f" {_TRAFFIC_LOCKS[i % len(_TRAFFIC_LOCKS)]}.")
+            else:
+                locks += (" TRAFFIC LOCK: remove any "
+                          "original vehicles; do NOT add any "
+                          "car, van, bus, e-bike or bicycle -- "
+                          "this scene has no road for them.")
         return locks
 
     def _prompt(self, shot, slot_idx=None):

@@ -345,5 +345,21 @@ check("traffic" in app._REVIEW_CHECKS
       and "10. traffic" in app._REVIEW_PROMPT,
       "review traffic check wired")
 
+# --- QA179 traffic gating ---
+_j = app.FusionJob("t41", "/tmp/pf-t41", "merged")
+_j._plan = {"env": "outdoor", "scene": "天门山天梯",
+            "elements": ["台阶", "香炉"], "add_ok": [],
+            "remove_ok": [], "has_road": False,
+            "has_vehicles": False,
+            "weathers": app._assign_weathers("outdoor", "overcast")}
+_lk = _j._weather_camera_locks(1)
+check("do NOT add any" in _lk and "ONE different" not in _lk,
+      "no-road scene: removal-only traffic lock")
+_j._plan.update(has_road=True, has_vehicles=True)
+check("ONE different" in _j._weather_camera_locks(1),
+      "road scene: vehicle lock injected")
+check("still check 4, 5, 8 and 10" in app._REVIEW_PROMPT,
+      "review fallback includes traffic")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
