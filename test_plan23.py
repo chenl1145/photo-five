@@ -71,7 +71,10 @@ check(app._validate_plan(bad) is None, "4 slots rejected")
 bad2 = dict(INDOOR, env="space")
 check(app._validate_plan(bad2) is None, "bad env rejected")
 dup = dict(INDOOR, slots=[INDOOR["slots"][0]] * 5)
-check(app._validate_plan(dup) is None, "duplicate slots rejected")
+_dup_plan = app._validate_plan(dup)
+check(_dup_plan is not None
+      and len(set(_dup_plan["slots"])) == 5,
+      "duplicate slots downgraded to distinct safe variants (.34)")
 
 # indoor sky scrub
 slip = dict(INDOOR, slots=[
@@ -93,8 +96,9 @@ check(app._plan_parse_text("not json") is None, "garbage -> None")
 job = app.FusionJob("plan23", tempfile.mkdtemp(), "locked")
 job._plan = p
 prompt = job._prompt(p["slots"][0])
-check("INDOOR scene: NEVER add sky" in prompt,
-      "indoor prompt forbids sky")
+check("NEVER add sky" in prompt
+      and "MERGED MODE, INDOOR" in prompt,
+      "indoor merged prompt forbids sky (.38)")
 check("Change the sky and weather" not in prompt,
       "indoor prompt has no sky-change instruction")
 check("SCENE PLAN" in prompt and "咖啡杯" in prompt,
@@ -103,13 +107,15 @@ check("HARD RULES" in prompt and "front face" in prompt,
       "baseline hard rules kept")
 job2 = app.FusionJob("plan23b", tempfile.mkdtemp(), "multi")
 job2._plan = p
-mp = job2._prompt(p["slots"][1])
-check("INDOOR scene: NEVER add sky" in mp
-      and "different camera" in mp, "multi indoor common")
+mp = job2._prompt(p["slots"][1], 1)
+check("NEVER add sky" in mp and "CAMERA LOCK" in mp
+      and job2.mode == "merged",
+      "legacy multi maps merged indoor + camera lock (.38)")
 job3 = app.FusionJob("plan23c", tempfile.mkdtemp(), "locked")
-fp = job3._prompt(job3.shots[0][1])
-check("SCENE PLAN" not in fp and "Change the sky" in fp,
-      "no plan -> fixed variant prompt unchanged")
+fp = job3._prompt(job3.shots[0][1], 0)
+check("SCENE PLAN" not in fp and "WEATHER LOCK" in fp
+      and "CAMERA LOCK" in fp and "MERGED MODE" in fp,
+      "no plan -> merged fallback variant + locks (.38)")
 
 # planner timeout fallback: PLAN_FN slow -> _plan_scene via race
 # (PLAN_FN path is direct; simulate worker fallback instead)

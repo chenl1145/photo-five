@@ -96,6 +96,8 @@ check(not any(x.startswith("low_res_fallback") for x in
 # --- Agnes 429: one backoff retry before fallback; gates_status
 # + meta.json persisted with composition metrics ---
 app.AGNES_429_BACKOFF_S = 0
+# .38: isolate 429 retry from live visual review
+os.environ["PHOTO_FIVE_REVIEW"] = "off"
 d = tempfile.mkdtemp(prefix="pf-seq1457-")
 job = app.FusionJob("seq1457", d, "locked", gates_enabled=True)
 job.base = Image.open(os.path.join(car, "orig.png")).convert("RGB")
@@ -108,7 +110,7 @@ def flaky(name, shot, slot=0, **k):
         err = Exception("Agnes HTTP 429: rate limited")
         err.status = 429
         raise err
-    return job.base.copy()
+    return Image.new("RGB", job.base.size, (235, 225, 200))
 
 
 job._provider_edit = flaky

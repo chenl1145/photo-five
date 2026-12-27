@@ -78,19 +78,16 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 .card{background:#1c1c1c;border-radius:10px;padding:10px;min-height:180px}
 .card img{width:100%;border-radius:6px}
 .st{color:#9ab;font-size:13px}button{margin-top:8px;padding:6px 14px;border-radius:6px;border:0;cursor:pointer}
-.card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}#modeTip{color:#fc9}
+.card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}
 </style>
 <h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span> <button id=updCheck>立即检测更新</button> <button id=stopSvc>停止服务</button></h2>
-<p class=st>生成图，非实拍。任意类型底图通用。默认锁构图：底图物件大致不重构图，天空天气/光线五张各异并整图联动重打光，人物东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
-<p>模式：
-<label><input type=radio name=mode value=locked checked> 锁构图（默认，天空天气可变）</label>
-<label><input type=radio name=mode value=multi> 多机位（换左右/远近/天气，底图只作地点参考）</label></p>
+<p class=st>生成图，非实拍。任意类型底图通用。合并模式：锁场景（建筑/招牌/主体/布局认得出、不重构图不发明）+ 五张换机位（左右/远近/高低角度各异）+ 五张天气明显不同且都不同于底图，整图联动重打光；人物按场景生成、东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
 <p>档位：
 <label><input type=radio name=tier value=quality checked> 稳质档（默认，Agnes 三 key 齐发优先，Cloudflare 只兜底）</label>
 <label><input type=radio name=tier value=fast> 最快档（Cloudflare 先发竞速，快但画质弱）</label></p>
 <p class=st>自动闸常开（缩略图/正脸/饱和暗部等）：只提醒标 needs_review，不拦打包下载；觉得误报点「接受此图」或单张重抽。</p>
 <p>场景判断：<label><input type=checkbox id=planToggle checked> 先看图判断室内/室外再生成（适合加什么/减什么，不乱加乱减；关掉退回规定五变体）</label></p>
-<p id=modeTip></p><p id=planInfo style="color:#9d9"></p><p id=cleanWarn style="color:#fc9"></p>
+<p id=planInfo style="color:#9d9"></p><p id=cleanWarn style="color:#fc9"></p>
 <div id=drop>拖底图到页面任意位置，松手立刻生成五张；或点击选择底图<input type=file id=file accept="image/*" hidden></div>
 <p><button id=zip disabled>打包下载五张 (zip)</button> <button id=copyDiag>一键复制诊断</button> <span class=st id=info></span></p>
 <p class=st id=proxyInfo></p>
@@ -148,20 +145,19 @@ async function upload(f){if(!f)return;
  // second base image never looks ignored and stale polls cannot
  // repaint the previous five over the new round.
  clearInterval(timer);jobId=null;lastJob=null;document.getElementById('zip').disabled=true;
- document.getElementById('cleanWarn').textContent='';document.getElementById('modeTip').textContent='';document.getElementById('planInfo').textContent='场景判断中…';
+ document.getElementById('cleanWarn').textContent='';document.getElementById('planInfo').textContent='场景判断中…';
  info.textContent='已识别新底图「'+(f.name||'粘贴的图片')+'」，正在生成五张…';
  document.getElementById('grid').innerHTML=[1,2,3,4,5].map(n=>'<div class=card><div class=st>#'+n+' · 生成中…</div></div>').join('');
  window.scrollTo({top:0,behavior:'smooth'});
  try{
-  const mode=document.querySelector('input[name=mode]:checked').value;
   const tier=document.querySelector('input[name=tier]:checked').value;
   const plan=document.getElementById('planToggle').checked?'on':'off';
-  const r=await fetch('/api/jobs?mode='+mode+'&tier='+tier+'&plan='+plan,{method:'POST',body:await f.arrayBuffer(),
+  const r=await fetch('/api/jobs?tier='+tier+'&plan='+plan,{method:'POST',body:await f.arrayBuffer(),
     headers:{'Content-Type':f.type||'application/octet-stream'}});
   const j=await r.json().catch(()=>({}));
   if(seq!==uploadSeq)return;
   if(!r.ok||!j.job_id)throw new Error(j.error||('HTTP '+r.status));
-  jobId=j.job_id;try{localStorage.setItem('pfJobId',jobId);}catch(e){} jobMode=mode; baseInfo='通道: '+j.provider_label+' · 档位:'+(tier==='fast'?'最快档(CF优先)':'稳质档(Agnes优先)')+' · 模式:'+(mode==='locked'?'锁构图':'多机位')+' · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
+  jobId=j.job_id;try{localStorage.setItem('pfJobId',jobId);}catch(e){} jobMode='merged'; baseInfo='通道: '+j.provider_label+' · 档位:'+(tier==='fast'?'最快档(CF优先)':'稳质档(Agnes优先)')+' · 模式:合并（锁场景+换机位+换天气） · 底图:'+(f.name||'粘贴的图片'); info.textContent=baseInfo+' · 生成中…';
   render(j); timer=setInterval(poll,2000);poll();
  }catch(err){if(seq===uploadSeq){info.textContent='这张底图没启动成功：'+err.message+'，再拖一次即可';document.getElementById('grid').innerHTML='<div class=card><div class=st>启动失败，再拖一次底图</div></div>';}}}
 async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
@@ -174,7 +170,7 @@ async function poll(){const id=jobId;if(!id)return;const seq=++pollSeq;
    document.getElementById('info').textContent=baseInfo+' · 首张 '+(j.first_image_ms||'-')+'ms · 五张 '+(j.total_5_ms||'-')+'ms';}
  }catch(e){if(id===jobId&&seq===pollSeq)info.textContent='进度读取失败: '+e.message+'（自动重试中）';}}
 function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementById('planInfo');
- if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+(z.floor!==undefined&&z.floor!==1?'·'+(z.floor<=0?'B'+(1-z.floor):z.floor)+'楼':'')+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
+ if(_p.status==='ok')_pi.textContent='场景判断: '+(_p.env==='indoor'?'室内':_p.env==='outdoor'?'室外':'半室外')+' · '+(_p.scene||'')+' · 光线:'+(_p.light||'')+' · 适合加:'+((_p.add_ok||[]).join('、')||'无')+' · 适合减:'+((_p.remove_ok||[]).join('、')||'原人/杂物')+' · 禁止:'+((_p.forbid||[]).join('、')||'乱改结构')+' · 可站:'+((_p.stand_zones&&_p.stand_zones.length)?_p.stand_zones.map(z=>z.element+(z.floor!==undefined&&z.floor!==1?'·'+(z.floor<=0?'B'+(1-z.floor):z.floor)+'楼':'')+'('+(z.actions||[]).join('/')+')').join('、'):'无可站区·只加物/光线')+(_p.weathers&&_p.weathers.length?' · 天气:'+(_p.base_weather||'?')+'→'+_p.weathers.join('/'):'')+'（'+(_p.model||'')+' '+((_p.ms||0)/1000).toFixed(1)+'s）';
  else if(_p.status==='fallback')_pi.textContent='场景判断未成（'+(_p.note||'超时')+'），已退回规定五变体';
  else if(_p.status==='off')_pi.textContent='场景判断已关，规定五变体';
  else _pi.textContent='场景判断中…';const _n=j.slots.filter(s=>['done','needs_review'].includes(s.status)).length;const _z=document.getElementById('zip');_z.disabled=!_n;_z.textContent='打包下载（已完成 '+_n+'/5）';document.getElementById('cleanWarn').textContent=j.clean_base_needs_review?('底图原人未清净/未验（'+(j.clean_base||'')+'）：五张全部标 needs_review，人工看过再接受；打包不拦。'):'';const g=document.getElementById('grid');g.innerHTML='';
@@ -193,7 +189,6 @@ function render(j){lastJob=j;const _p=j.plan||{};const _pi=document.getElementBy
    (s.status==='needs_review'?' <button onclick="acceptSlot('+s.slot_id+')">接受此图</button>':'')+
    (s.prev_available?' <button onclick="restoreSlot('+s.slot_id+')">恢复上一张</button>':'');
   g.appendChild(c);});}
-document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{const m=document.querySelector('input[name=mode]:checked').value;const t=document.getElementById('modeTip');if(jobId&&lastFile&&m!==jobMode){t.innerHTML='已切换到'+(m==='locked'?'锁构图':'多机位')+'，当前五张仍是旧模式结果。<button onclick="upload(lastFile)">按新模式重跑整组</button>';}else t.textContent='已选模式：'+(m==='locked'?'锁构图':'多机位')+'，拖底图开始';});
 document.querySelectorAll('input[name=tier]').forEach(r=>r.onchange=()=>{const t=document.querySelector('input[name=tier]:checked').value;info.textContent='已选档位：'+(t==='fast'?'最快档（CF优先）':'稳质档（Agnes优先）')+'，下次生成生效';});
 function lbSlots(){return lastJob?lastJob.slots.filter(s=>['done','needs_review'].includes(s.status)).map(s=>s.slot_id):[]}
 function openLb(n){const a=lbSlots();lbIdx=Math.max(0,a.indexOf(n));showLb();}
@@ -224,8 +219,8 @@ document.getElementById('zip').onclick=async()=>{if(!jobId){info.textContent='�
   info.textContent='打包下载完成（'+Math.round(b.size/1024)+'KB）';
  }catch(e){info.textContent='打包下载失败: '+e.message;}};
 document.getElementById('copyDiag').onclick=async()=>{const j=lastJob;let t='photo-five 诊断\\n版本: '+document.querySelector('h2 .st').textContent+'\\n代理: '+document.getElementById('proxyInfo').textContent+'\\n更新: '+document.getElementById('upd').textContent+'\\n';
- if(j){t+='job='+j.job_id+' mode='+j.mode+' base='+JSON.stringify(j.base_size||'')+' clean='+(j.clean_base||'')+'\\n';
-  j.slots.forEach(s=>{t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\\n';});}
+ if(j){const _pl=j.plan||{};t+='job='+j.job_id+' mode='+j.mode+' base='+JSON.stringify(j.base_size||'')+' clean='+(j.clean_base||'')+' base_weather='+(_pl.base_weather||'-')+' weathers='+JSON.stringify(_pl.weathers||[])+'\\n';
+  j.slots.forEach(s=>{const _vc=(s.visual_gate_detail&&s.visual_gate_detail.checks)||{};const _bad=Object.keys(_vc).filter(k=>['fail','uncertain'].includes(_vc[k].result)).map(k=>k+'='+_vc[k].result+':'+(_vc[k].evidence||''));t+='#'+s.slot_id+' '+s.status+' provider='+(s.provider||'-')+' weather='+(s.weather||'-')+' elapsed_ms='+(s.elapsed_ms??'-')+' gate_fails='+JSON.stringify(s.gate_fails||[])+' visual_gate='+(s.visual_gate||'-')+' visual_bad='+JSON.stringify(_bad)+' face_gate='+(s.face_gate||'-')+' visual_ms='+(s.visual_ms??'-')+' base_thumb_diff='+(s.base_thumb_diff??'-')+' diag='+JSON.stringify(s.diag||null)+' attempts='+JSON.stringify(s.attempts||[])+' fail='+(s.fail_reason||'')+'\\n';});}
  try{await navigator.clipboard.writeText(t);info.textContent='诊断已复制，粘贴发回来即可';}
  catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch(_){}ta.remove();info.textContent=ok?'诊断已复制（兼容模式）':'复制失败，诊断文本：'+t;}};
 document.getElementById('proxySave').onclick=async()=>{const btn=document.getElementById('proxySave'),el=document.getElementById('connResult');
@@ -866,6 +861,285 @@ _ANTI_AI = (
     "background slightly soft, light and shadow exactly as a "
     "phone camera would record them. Slightly soft/low-resolution "
     "is FINE and preferred over glossy AI perfection.")
+
+# --- .38 merged mode (owner 2026-12-27: locked + multi in ONE
+# mode -- lock the scene identity, change camera per slot,
+# change weather per slot obviously and never like the base;
+# people generated to fit the scene, not random templates;
+# added things must not look AI / copied-from-base). Weather
+# is assigned deterministically in code from the planner's
+# base_weather judgement, never left to the shot sentence.
+_BASE_WEATHERS_OUT = ("clear_morning", "midday", "overcast",
+                      "golden", "after_rain", "blue_hour",
+                      "night", "fog")
+_BASE_WEATHERS_IN = ("indoor_bright", "indoor_warm",
+                     "indoor_dim", "indoor_cool")
+# id -> whole-frame spec (sky/light colour, shadows, ground
+# wet/dry, colour temperature all pinned so the change reads
+# at thumbnail size). Pool order = contrast order: filtered
+# first five always span warm/cool/dark/wet.
+_WEATHER_POOL_OUT = [
+    ("golden", "GOLDEN HOUR: whole frame warm orange-gold, "
+     "orange-pink sunset sky if visible, low warm backlight, "
+     "long soft shadows toward camera, warm rim light on "
+     "edges/hair, dry ground, colour temperature strongly warm"),
+    ("fog", "THICK FOG: pale grey-white fog swallowing the "
+     "background, visibility short, flat diffuse shadowless "
+     "light, desaturated cool grey palette, damp matte "
+     "surfaces, no blue sky anywhere"),
+    ("blue_hour", "BLUE HOUR: deep blue twilight whole frame, "
+     "dark blue sky with faint warm horizon band if visible, "
+     "scene lights on with warm glow against cool blue "
+     "ambient, foliage darkened, shadows soft and fading, "
+     "dry ground, phone night-photo grain"),
+    ("clear_morning", "CLEAR MORNING: fresh blue sky with a "
+     "few white clouds if visible, crisp diagonal sunlight "
+     "from the side, sharp short shadows, clean cool-neutral "
+     "daylight, dry bright ground, no orange tint"),
+    ("after_rain", "AFTER RAIN: ground/stone/walls visibly wet "
+     "with reflections and drips, sky clearing blue-grey, "
+     "fresh saturated colours, soft directional light, every "
+     "surface wet together, no rain falling"),
+    ("night", "NIGHT: dark night sky if visible, scene lit "
+     "only by its own lamps/signs/windows with warm pools of "
+     "light and deep shadow between, high contrast, cool "
+     "dark ambient, dry ground, phone night grain"),
+    ("overcast", "OVERCAST: uniform pale grey clouded sky if "
+     "visible, even diffuse shadowless daylight, muted "
+     "desaturated colours, neutral-cool temperature, dry "
+     "matte ground, no sun patches anywhere"),
+    ("midday", "MIDDAY: high harsh overhead sun, short hard "
+     "shadows directly under objects, bright washed sky if "
+     "visible, neutral-white daylight, strong contrast, dry "
+     "pale ground"),
+]
+_WEATHER_POOL_IN = [
+    ("warm_lamp", "WARM LAMP LIGHT: room lit mainly by warm "
+     "yellow lamps, cosy amber pools, window daylight weak/"
+     "absent, warm colour temperature throughout, soft "
+     "shadows"),
+    ("cool_overcast_window", "COOL OVERCAST WINDOW LIGHT: "
+     "flat grey-blue daylight through existing windows, lamps "
+     "off, cool desaturated palette, shadowless even light"),
+    ("dim_closing", "DIM CLOSING TIME: most lights low/off, "
+     "one or two warm pools left, deep soft shadow in "
+     "corners, quiet end-of-day mood, low overall exposure"),
+    ("golden_window", "GOLDEN WINDOW LIGHT: low warm sunlight "
+     "streaming through existing windows, long warm patches "
+     "and shadows across floor/furniture, amber rim light, "
+     "rest of room in warm shade"),
+    ("bright_window", "BRIGHT WINDOW DAYLIGHT: strong clean "
+     "daylight flooding through existing windows, bright "
+     "airy room, crisp soft shadows, neutral temperature, "
+     "lamps off"),
+    ("night_lamp", "NIGHT LAMPS: dark outside existing "
+     "windows, warm lamp pools inside against dark blue-grey "
+     "shadow, high warm/cool contrast, phone night grain"),
+    ("mixed_lamp_daylight", "MIXED LIGHT: cool window daylight "
+     "on one side, warm lamps on the other, visible warm/cool "
+     "split across the room, both sources reflected in "
+     "surfaces"),
+    ("soft_diffuse_ceiling", "SOFT CEILING LIGHT: even "
+     "diffuse neutral ceiling light, windows dim/secondary, "
+     "flat shadowless illumination, neutral temperature, "
+     "calm office-like evenness"),
+]
+# base_weather -> pool ids too similar to use (same class or
+# near class): none of the five may look like the base weather.
+_WEATHER_SIMILAR = {
+    "clear_morning": {"clear_morning", "midday"},
+    "midday": {"midday", "clear_morning"},
+    "overcast": {"overcast", "fog", "after_rain"},
+    "fog": {"fog", "overcast", "after_rain"},
+    "golden": {"golden"},
+    "after_rain": {"after_rain", "overcast"},
+    "blue_hour": {"blue_hour", "night"},
+    "night": {"night", "blue_hour"},
+    "indoor_bright": {"bright_window", "cool_overcast_window",
+                      "soft_diffuse_ceiling"},
+    "indoor_cool": {"cool_overcast_window", "bright_window",
+                    "soft_diffuse_ceiling"},
+    "indoor_warm": {"warm_lamp", "night_lamp", "golden_window"},
+    "indoor_dim": {"dim_closing", "night_lamp"},
+}
+_WEATHER_SPEC = dict(_WEATHER_POOL_OUT + _WEATHER_POOL_IN)
+# No-plan fallback five (env unknown): same contrast order.
+_FALLBACK_WEATHERS = ["golden", "fog", "blue_hour",
+                      "clear_morning", "after_rain"]
+
+
+def _assign_weathers(env, base_weather):
+    """Five distinct weather ids, none same/near the base
+    weather (.38). Deterministic pool order."""
+    pool = (_WEATHER_POOL_IN if env == "indoor"
+            else _WEATHER_POOL_OUT)
+    banned = _WEATHER_SIMILAR.get(base_weather, {base_weather})
+    picked = [wid for wid, _ in pool if wid not in banned][:5]
+    if len(picked) < 5:  # cannot happen with current pools
+        for wid, _ in pool:
+            if wid not in picked:
+                picked.append(wid)
+            if len(picked) == 5:
+                break
+    return picked
+
+
+# Five camera positions (.38 merged): same place, new viewpoint
+# each slot -- with weather + people change, output must never
+# read as a copy of the base at thumbnail size.
+_CAMERA_LOCKS = [
+    "CAMERA LOCK: photographer stepped BACK and to the "
+    "front-left, wider establishing view at a slight angle, "
+    "more of the same scene in frame than the reference",
+    "CAMERA LOCK: medium shot from the RIGHT side at about "
+    "45 degrees, closer than the reference, scene elements "
+    "seen from their right flank",
+    "CAMERA LOCK: LOW camera near ground/floor level looking "
+    "slightly up, nearer subject scale, foreground surface "
+    "leading into the same scene",
+    "CAMERA LOCK: medium-wide from the LEFT, framed past an "
+    "existing foreground element already in the scene on the "
+    "left edge, deeper view into the same place",
+    "CAMERA LOCK: medium-close from the front-right, slightly "
+    "HIGHER than eye level looking gently down, tighter crop "
+    "on the same scene's main subject",
+]
+_CAMERA_LOCKS_INDOOR = [
+    "CAMERA LOCK: photographer stepped back toward the room "
+    "entrance/corner, wider view of the same room and layout",
+    "CAMERA LOCK: from the RIGHT side of the same room at "
+    "about 45 degrees, medium shot, furniture seen from "
+    "their right flank",
+    "CAMERA LOCK: LOW camera near floor/table height looking "
+    "slightly up across the same room",
+    "CAMERA LOCK: from the LEFT side, framed past an "
+    "existing foreground fixture/furniture edge, deeper view "
+    "into the same room",
+    "CAMERA LOCK: medium-close from the front-right, "
+    "slightly higher than eye level, tighter crop on the "
+    "same room's main subject",
+]
+
+# .38 real-run fix: prompt-only CAMERA LOCK barely moved the
+# framing (image-edit model reproduces the reference frame).
+# Deterministic per-slot crop of the generation input forces
+# a real viewpoint/framing shift; gates still compare against
+# the ORIGINAL base, so the shift counts toward anti-copy diff.
+_SLOT_FRAMING = [(0.0, 0.0, 1.0, 1.0), (0.12, 0.02, 1.0, 0.98),
+                 (0.08, 0.12, 0.92, 1.0), (0.0, 0.0, 0.88, 0.94),
+                 (0.06, 0.0, 0.96, 0.90)]
+
+
+def _frame_base(img, i):
+    x0, y0, x1, y1 = _SLOT_FRAMING[i % 5]
+    if (x0, y0, x1, y1) == (0.0, 0.0, 1.0, 1.0):
+        return img
+    w, h = img.size
+    crop = img.crop((int(w * x0), int(h * y0),
+                     int(w * x1), int(h * y1)))
+    return crop.resize((w, h), _Image.LANCZOS)
+
+
+# Merged common (.38): scene identity locked like locked mode
+# (recognisable, no recompose/invent), camera moves like multi.
+# LOCKED_RULES (9) same-FOV conflicts and is NOT sent; (8)
+# no-delete/replace foreground fixed object is kept inline.
+_MERGED_COMMON = (
+    "MERGED MODE: this is the SAME place as the reference -- "
+    "its buildings, signs (text legible, never garbled), main "
+    "subject, fixed objects and layout stay recognisable and "
+    "in their real relative positions; never recompose, move, "
+    "delete or replace-in-place existing structures/objects, "
+    "never invent new architecture, signs or scenery from "
+    "another place. But the CAMERA MOVES as the CAMERA LOCK "
+    "below says (not the reference viewpoint) and the WEATHER "
+    "changes as the WEATHER LOCK below says, relighting the "
+    "WHOLE frame together -- sky/ambient, facades, ground "
+    "wet/dry, vegetation, reflections, shadows and people's "
+    "light all match the new weather, no pasted sky, no "
+    "leftover tint of the reference weather. Existing fixed "
+    "objects visible in the new frame keep their identity "
+    "(they may be cropped or out of frame from the new "
+    "viewpoint, never swapped for a different object). "
+    "Candid smartphone snapshot taken on the spot: people "
+    "truly present, never pasted on, natural contact shadow, "
+    "correct perspective scale, clothing detail visible, "
+    "slight phone grain, natural snapshot tones, not a "
+    "cinematic poster. People default to East Asian "
+    "appearance with everyday Chinese casual clothing, face "
+    "turned away/bowed/side profile/softly blurred, nobody "
+    "looks at the camera, no clear front face. Added people/"
+    "items must look like they were really there when the "
+    "photo was taken: matte, slightly worn/used, same light, "
+    "colour temperature, depth of field and grain as the "
+    "scene, edges never glowing or haloed, no plastic/neon/"
+    "brand-new-product look, natural skin and fabric texture. "
+) + _v3.HARD_RULES + " "
+_MERGED_COMMON_INDOOR = (
+    "MERGED MODE, INDOOR: this is the SAME room as the "
+    "reference -- walls, windows, doors, fixtures, furniture, "
+    "signs (text legible, never garbled) and layout stay "
+    "recognisable and in their real relative positions; "
+    "never recompose, move, delete or replace-in-place "
+    "existing furniture/fixtures, never invent new windows, "
+    "doors or scenery. NEVER add sky, weather, rain, sunset "
+    "or outdoor scenery; only the interior light changes as "
+    "the WEATHER LOCK below says, relighting the WHOLE room "
+    "consistently (walls, floor, furniture, reflections, "
+    "people's light). The CAMERA MOVES within the same room "
+    "as the CAMERA LOCK below says. Candid smartphone "
+    "snapshot: people truly present, never pasted on, "
+    "natural contact shadow on floor/chair, correct "
+    "perspective scale, slight phone grain, natural tones. "
+    "People East Asian appearance, everyday Chinese casual "
+    "clothing, face turned away/bowed/side profile/blurred, "
+    "no clear front face. Added people/items must look like "
+    "they were really there: matte, slightly worn, same "
+    "light/colour temperature/depth of field/grain as the "
+    "room, edges never glowing, no plastic/neon/new-product "
+    "look, natural skin and fabric texture. "
+) + _v3.HARD_RULES + " "
+
+# No-plan fallback five (.38): people/item stagger only --
+# camera + weather come from the locks appended per slot, so
+# the five differ in viewpoint AND weather even without a
+# planner; people stay scene-generic, never random personas.
+_MERGED_FALLBACK_SHOTS = [
+    ("merged_1_one_person",
+     "ONE ordinary person who naturally belongs in this "
+     "place (visitor/customer/passer-by as fits), LEFT zone, "
+     "mid/far distance, side profile, doing what people "
+     "normally do here, on an existing dry solid surface; "
+     "if no such surface or people do not fit this scene, "
+     "no people and one scene-fitting matte item instead."),
+    ("merged_2_item_only",
+     "NO people in this shot. One large matte everyday item "
+     "that naturally belongs to this scene in the RIGHT "
+     "foreground on an existing support, or nothing added "
+     "if none fits -- camera and weather change alone "
+     "differentiate the shot."),
+    ("merged_3_small_group",
+     "A small coherent group of 3 people who naturally "
+     "belong here together (friends/family/colleagues as "
+     "fits the place), CENTER-RIGHT midground, shared "
+     "activity, natural spacing, different ages/clothing, "
+     "not clones, not posing; if the space is small/private "
+     "or no existing support fits a group, ONE person "
+     "instead, or no people if people do not fit."),
+    ("merged_4_empty",
+     "NO people and no added item: the place itself, "
+     "original people/clutter removed, existing structures "
+     "exactly as they are, differentiated by camera "
+     "position and weather alone."),
+    ("merged_5_two_people",
+     "TWO ordinary people who naturally belong here, "
+     "CENTER-LEFT midground, walking/standing together in "
+     "side profile with natural spacing and different "
+     "clothing, on an existing dry solid surface; if "
+     "people do not fit, one scene-fitting matte item "
+     "instead."),
+]
+
 _PLAN_PROMPT = (
     "You are the scene planner for a photo-variation tool. Look at "
     "this base photo and judge it BEFORE any edit, in this order: "
@@ -876,6 +1150,16 @@ _PLAN_PROMPT = (
     "greenhouse / station canopy), "
     '"scene": short Chinese scene name, '
     '"light": short Chinese current light, '
+    '"base_weather": the reference photo weather/light class, '
+    "EXACTLY one of: outdoor/semi clear_morning|midday|"
+    "overcast|golden|after_rain|blue_hour|night|fog; indoor "
+    "indoor_bright|indoor_warm|indoor_dim|indoor_cool. Judge "
+    "from sky/light/shadows/ground wet-dry actually visible "
+    "and MATCH your light text: overcast=grey diffuse light, "
+    "no hard shadows (even at noon); midday=bright overhead "
+    "sun with hard shadows; clear_morning=bright blue morning "
+    "sun; fog=visible mist softening distance; after_rain=wet "
+    "reflective ground, no rain falling. " 
     '"elements": up to 10 short Chinese names of EXISTING elements '
     "visible in the photo (ground, bridge, bench, elevator, counter, "
     "water, lotus leaves...), "
@@ -925,15 +1209,26 @@ _PLAN_PROMPT = (
     '"forbid": up to 5 edits that must NOT happen, Chinese, '
     '"placements": EXACTLY 5, one per slot: {\"person\":bool,'
     '\"count\":int,\"zone\": stand_zone id or null,\"action\": '
-    "stand|sit|lean|walk|none}. Person slots MUST reference a "
+    "stand|sit|lean|walk|none,\"who\": English description of "
+    "WHO the people are (person=true REQUIRED: age range, "
+    "clothing, activity -- and they must be people who "
+    "naturally belong to THIS scene's function: scenic-spot "
+    "visitors, mall shoppers, cafe guests, street passers-by, "
+    "diners, colleagues...; NEVER a profession/prop/activity "
+    "unrelated to this place, never random passers-by in a "
+    "private/small space)}. Person slots MUST reference a "
     "stand_zone and an action that zone allows, count within its "
     "capacity; different person slots use different (zone,action) "
     "when possible, at most 2 person slots if only one zone. "
     '"slots": EXACTLY 5 English shot sentences, 25-60 words, all '
     "clearly different, tailored to THIS scene. Each sentence "
-    "names its light, add/remove choice, and for person slots the "
-    "existing element + action (e.g. sitting on the existing "
-    "bench). HARD RULES: (1) A person may only stand/sit/lean/walk "
+    "names ONLY its people/item, add/remove choice, and for "
+    "person slots the existing element + action (e.g. sitting "
+    "on the existing bench). Do NOT write weather, light, "
+    "time of day or camera position/angle in slot sentences: "
+    "weather and camera are assigned by the system per slot "
+    "and override anything you write. HARD RULES: (1) A person "
+    "may only stand/sit/lean/walk "
     "on an EXISTING visible element listed in stand_zones, feet/"
     "body fully supported with contact shadow, correct perspective "
     "scale, mid/far ground. (2) NEVER invent stairs, a bridge, "
@@ -945,17 +1240,24 @@ _PLAN_PROMPT = (
     "lotus leaves, tabletops, railings, roofs or ledges. "
     "(4) Stagger only if stand_zones is non-empty: slot1 one "
     "person using an existing element, slot2 item-only or empty, "
-    "slot3 different people/element, slot4 nothing added light "
-    "only, slot5 person or item in another zone, most different "
-    "light. If stand_zones=[], ALL five slots person=false, each "
-    "sentence says NO people in this shot, differentiate by light "
-    "steps and small items on existing surfaces only. "
-    "(5) Light fits env -- indoor: window light, lamp warmth, "
-    "NEVER sky/weather/rain/sunset sky/outdoor scenery; outdoor: "
-    "weather/sky may vary; semi: keep cover, light through it "
-    "varies. People East Asian, everyday Chinese clothing, back/"
-    "side profile, no clear front face. Add/remove ONLY what "
-    "fits; never invent structures, signs, windows or furniture; "
+    "slot3 different people/element, slot4 nothing added, "
+    "slot5 person or item in another zone. GROUP: if the scene "
+    "suits people and some zone capacity>=3, at least one slot "
+    "(slot3 preferred) is a coherent small group of 3-4 people "
+    "with a shared activity (friends/family/colleagues as fits "
+    "this place); small/private spaces never get a forced "
+    "crowd. Stagger counts across person slots (1 / 2 / 3-4 / "
+    "0), never the same count everywhere. If stand_zones=[], "
+    "ALL five slots person=false, each sentence says NO people "
+    "in this shot, differentiate by small items on existing "
+    "surfaces only (weather/camera are system-assigned). "
+    "(5) People fit env and scene function -- indoor people "
+    "are this room's own users (guests/customers/colleagues), "
+    "outdoor people belong to this place; NEVER sky/weather/"
+    "rain/sunset in slot sentences (system assigns weather). "
+    "People East Asian, everyday Chinese clothing, back/side "
+    "profile, no clear front face. Add/remove ONLY what fits; "
+    "never invent structures, signs, windows or furniture; "
     "sign text and main subject untouched. "
     "(6) PHYSICAL COMMON SENSE, every slot: person height vs "
     "anchors (door ~1.25x person, railing/counter waist-to-chest, "
@@ -970,17 +1272,18 @@ _PLAN_PROMPT = (
     "lamps vs cool daylight through windows); clothing matches "
     "season and setting; people count/density plausible for the "
     "space (no crowd in a tiny room, no lone giant in a plaza). "
-    "(7) PEOPLE DIVERSITY: every person slot a DIFFERENT kind of "
-    "person -- vary age (elderly/middle-aged/student/teen), "
-    "gender, build, clothing, posture and activity to fit THIS "
-    "scene (strolling elderly couple, student with a book, "
-    "cyclist pushing a bike, woman photographing, friends "
-    "chatting seated, dog walker, delivery rider resting...). "
-    "NEVER default to a lone back-view person with a backpack, "
-    "and NEVER default to an adult holding a child's hand; "
-    "those two templates are banned unless the scene truly "
-    "demands them. Name each person's age/build/clothing/"
-    "activity explicitly in the slot sentence. "
+    "(7) PEOPLE FIT THIS SCENE: who (in placements) and the "
+    "slot sentence describe the SAME people -- age, clothing "
+    "and activity of people who naturally belong to this "
+    "exact place, varied across slots but never random: no "
+    "unrelated professions, props or activities, no crowd "
+    "where the space is small/private. A group slot is ONE "
+    "coherent group with a shared activity, natural spacing, "
+    "different ages/clothing, not clones, not posing. NEVER "
+    "default to a lone back-view person with a backpack, and "
+    "NEVER default to an adult holding a child's hand; those "
+    "two templates are banned unless the scene truly demands "
+    "them. "
     "(8) ANTI-AI LOOK: candid phone snapshot, slight grain and "
     "softness, muted colours, real fabric wrinkles, natural "
     "skin, no plastic gloss, no oversaturation, no HDR/beauty "
@@ -1207,6 +1510,56 @@ def _safe_surface(surface, element):
     return txt
 
 
+_WHO_SCENE_WORDS = (
+    (("咖啡", "茶馆", "奶茶"), "cafe guests in everyday "
+     "clothes, sitting/standing with drinks as people do here"),
+    (("商场", "商店", "超市", "市场", "店铺"), "shoppers in "
+     "everyday clothes browsing as people do in this store"),
+    (("餐厅", "饭店", "食堂", "小吃"), "diners in everyday "
+     "clothes at/near the tables as people do here"),
+    (("酒店", "宾馆", "民宿"), "hotel guests in everyday "
+     "clothes with small luggage as guests do here"),
+    (("办公室", "会议室", "工位"), "colleagues in ordinary "
+     "work clothes doing normal office things here"),
+    (("学校", "教室", "校园"), "students/teachers in everyday "
+     "clothes as people do on this campus"),
+    (("景区", "公园", "景点", "广场", "湖", "山", "寺", "桥"),
+     "visitors in everyday casual clothes sightseeing/"
+     "strolling as people do at this place"),
+    (("街道", "马路", "路口", "巷", "街"), "passers-by in "
+     "everyday clothes walking as people do on this street"),
+    (("车站", "地铁", "站台", "机场"), "travellers in "
+     "everyday clothes waiting/walking as people do here"),
+)
+_WHO_BAN_RE = re.compile(
+    r"(?i)backpack|holding (?:a |the )?child'?s hand|"
+    r"adult holding")
+
+
+def _who_fallback(env, scene):
+    """Scene-generic who (.38): planner who missing/short/
+    template -> people who naturally belong here, NEVER a
+    random persona from a pool."""
+    for words, who in _WHO_SCENE_WORDS:
+        if any(w in (scene or "") for w in words):
+            return who
+    if env == "indoor":
+        return ("ordinary customers/guests who naturally belong "
+                "in this indoor place, dressed for being here, "
+                "doing what people normally do here")
+    return ("ordinary visitors/passers-by who naturally belong "
+            "at this place, dressed for being here, doing what "
+            "people normally do here")
+
+
+def _clean_who(raw_who, env, scene):
+    who = " ".join(str(raw_who or "").split())[:220]
+    if len(who) < 20 or len(who.split()) < 4 or \
+            _WHO_BAN_RE.search(who):
+        return _who_fallback(env, scene)
+    return who
+
+
 def _validate_plan(raw):
     """Structured judgement or None (.25 physical placement).
     Structural damage -> None (race backup may win); a single
@@ -1219,6 +1572,40 @@ def _validate_plan(raw):
     env = str(raw.get("env", "")).strip().lower()
     if env not in ("indoor", "outdoor", "semi"):
         return None
+    # .38 base_weather: missing/illegal never voids the plan;
+    # default by env and mark unknown (assignment still
+    # excludes that class + near classes).
+    _bw = str(raw.get("base_weather", "")).strip().lower()
+    _bw_ok = _bw in (_BASE_WEATHERS_IN if env == "indoor"
+                     else _BASE_WEATHERS_OUT)
+    base_weather = _bw if _bw_ok else (
+        "indoor_bright" if env == "indoor" else "midday")
+    base_weather_unknown = not _bw_ok
+    # .38 real-run fix: planner wrote light=阴天漫射光 but
+    # base_weather=midday, so fog/after_rain (near overcast)
+    # were assigned and two slots came out near-copies. The
+    # Chinese light text is the more reliable signal: a clear
+    # keyword overrides a contradicting enum.
+    _light_txt = str(raw.get("light", ""))
+    _kw = ((("夜晚", "深夜", "夜色"), "night"),
+           (("蓝调", "暮色", "傍晚"), "blue_hour"),
+           (("黄昏", "夕阳", "落日"), "golden"),
+           (("雨后", "地面湿", "湿地面"), "after_rain"),
+           (("雾",), "fog"),
+           (("阴天", "漫射", "灰蒙", "阴沉"), "overcast"),
+           (("正午", "中午", "烈日"), "midday"),
+           (("清晨", "晴朗", "晴天"), "clear_morning")) \
+        if env != "indoor" else \
+        ((("昏暗", "打烊", "微光"), "indoor_dim"),
+         (("暖黄", "暖光", "灯光温"), "indoor_warm"),
+         (("冷白", "冷光", "阴天窗"), "indoor_cool"),
+         (("明亮", "阳光窗", "日光充足"), "indoor_bright"))
+    for _words, _cls in _kw:
+        if any(w in _light_txt for w in _words):
+            if _cls != base_weather:
+                base_weather = _cls
+                base_weather_unknown = False
+            break
     slots = raw.get("slots")
     if not isinstance(slots, list) or len(slots) != 5:
         return None
@@ -1290,7 +1677,6 @@ def _validate_plan(raw):
     zone_surfaces = " ".join(z["surface"].lower()
                              for z in zones.values())
     clean_slots, placements, seen_za = [], [], set()
-    _used_personas = set()
     person_slots = 0
     for i, (s_raw, p_raw) in enumerate(
             zip(slots, raw["placements"])):
@@ -1375,22 +1761,41 @@ def _validate_plan(raw):
                 lock += ("; never on " + " or ".join(forbid_surfaces))
             lock += ("; never invent stairs/bridge/platform/"
                      "doorway/window/road/railing/steps to stand on.")
-            lock += (f" Person in this slot (exactly {count} "
-                     f"{'person' if count == 1 else 'people'}): "
-                     f"{_pick_persona(env, count, action, _used_personas)}, "
-                     "East Asian, candid unposed posture, face "
-                     "turned away/side/bowed, no clear front face; "
-                     "NOT a lone back-view backpack template, NOT "
-                     "an adult holding a child's hand.")
+            who = _clean_who(p.get("who"), env,
+                             str(raw.get("scene", "")))
+            lock += (f" People in this slot (exactly {count} "
+                     f"{'person' if count == 1 else 'people'}, "
+                     f"no more, no fewer): {who}. East Asian, "
+                     "candid unposed posture, face turned "
+                     "away/side/bowed, no clear front face; NOT "
+                     "a lone back-view backpack template, NOT "
+                     "an adult holding a child's hand. Added "
+                     "people look really present: matte worn "
+                     "clothing, natural skin/fabric, same light/"
+                     "colour temperature/depth of field/grain "
+                     "as the scene, edges never glowing.")
+            if count >= 2:
+                lock += (" GROUP COHERENCE: one coherent group "
+                         "with a shared activity that fits this "
+                         "place, natural spacing between them, "
+                         "different ages/builds/clothing (never "
+                         "clones), all on the same support zone "
+                         "at consistent perspective scale/depth, "
+                         "nobody extra added, nobody posing for "
+                         "the camera.")
             placements.append({
                 "person": True, "count": count, "zone": zone["id"],
-                "action": action, "surface": zone["surface"],
+                "action": action, "who": who,
+                "surface": zone["surface"],
                 "position": zone["position"],
                 "scale": zone["scale"],
                 "floor": zone.get("floor", 1),
                 "anchors": zone.get("anchors", "")})
         else:
-            lock = " Placement lock: NO people in this shot"
+            lock = (" Placement lock: ZERO people in this shot "
+                    "-- nobody in foreground, midground or far "
+                    "background, no distant pedestrians, no "
+                    "riders, no silhouettes")
             if forbid_surfaces:
                 lock += ("; never place anything on "
                          + " or ".join(forbid_surfaces))
@@ -1398,7 +1803,7 @@ def _validate_plan(raw):
                      "doorway/window/road/railing/steps.")
             placements.append({
                 "person": False, "count": 0, "zone": None,
-                "action": "none", "surface": None,
+                "action": "none", "who": None, "surface": None,
                 "position": None, "scale": None})
         clean_slots.append(s + lock)
     if len(set(clean_slots)) < 5:
@@ -1415,6 +1820,9 @@ def _validate_plan(raw):
             _seen.add(clean_slots[_i])
     return {
         "env": env,
+        "base_weather": base_weather,
+        "base_weather_unknown": base_weather_unknown,
+        "weathers": _assign_weathers(env, base_weather),
         "scene": str(raw.get("scene", ""))[:40],
         "light": str(raw.get("light", ""))[:40],
         "elements": elements,
@@ -1592,7 +2000,12 @@ REVIEW_FAST_DELAY_S = _env_float(
 REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
-                  "new_structure", "floor", "ai_look")
+                  "new_structure", "floor", "ai_look",
+                  "weather", "people_fit")
+# .38 new checks: a verdict missing them (old mock / older
+# model habit) degrades those two to uncertain, never voids
+# the whole review; the original seven stay required.
+_REVIEW_NEW_CHECKS = ("weather", "people_fit")
 _REVIEW_FIX = {
     "visual_support": "REDRAW FIX: place the subject only on an "
     "existing solid surface from the reference (existing floor, "
@@ -1617,6 +2030,25 @@ _REVIEW_FIX = {
     "colours, real fabric wrinkles, natural skin, no plastic "
     "gloss, no oversaturation/HDR/beauty filter, believable "
     "shadow; slightly blurry is fine.",
+    "visual_weather": "REDRAW FIX: weather/light too similar "
+    "to the reference (or target weather not obvious): move "
+    "the camera further, push the assigned weather much "
+    "harder (sky/light colour, shadows, ground wet/dry, "
+    "colour temperature), change subject position zone -- "
+    "the result must differ from the reference at thumbnail "
+    "size, never look like a copy of it.",
+    "visual_people_fit": "REDRAW FIX: people must belong to "
+    "this scene's function (its own visitors/customers/"
+    "passers-by), exactly the intended count, one coherent "
+    "group with shared activity and natural spacing if "
+    "several, different ages/clothing, no random unrelated "
+    "people, no clones, no posing.",
+    "too_similar_to_base": "REDRAW FIX: too similar to the "
+    "reference photo: move the camera position/angle/"
+    "distance clearly, push the assigned weather/light much "
+    "further from the reference, and put the subject in a "
+    "different position zone -- thumbnail-clearly different "
+    "from the reference, never a copy of it.",
     "visual_new_structure": "REDRAW FIX: do NOT invent stairs, "
     "bridge, platform, door, window, road or railing; use only "
     "structures and surfaces already in the reference (existing "
@@ -1625,10 +2057,12 @@ _REVIEW_FIX = {
 _REVIEW_PROMPT = (
     "You are a strict photo-edit inspector. Image 1 is the "
     "REFERENCE base photo. Image 2 is an edited version of it "
-    "(mode={mode}: locked=same camera/geometry; multi=same place "
-    "re-rendered from another viewpoint). Scene env judged "
+    "(mode={mode}: merged=same place/scene identity locked, "
+    "but camera viewpoint AND weather/light changed per slot; "
+    "locked/multi are legacy names for the same merged mode). "
+    "Scene env judged "
     "earlier: {env}. This slot intended: {hint}. Judge ONLY "
-    "these five checks on image 2, comparing with image 1: "
+    "these checks on image 2, comparing with image 1: "
     "1. support: every added person/item rests on a real surface "
     "with full contact and contact shadow. FAIL if floating, "
     "hovering, straddling a pipe/rim/ledge/railing, or pasted-on. "
@@ -1673,18 +2107,43 @@ _REVIEW_PROMPT = (
     "over-smooth surfaces, oversaturated colours, HDR glow, "
     "beauty-filter faces, fake painted shadow, or the generic "
     "template look (lone back-view person with backpack, adult "
-    "holding a child's hand as a stock pose). Slight blur, "
-    "grain and muted phone-photo softness PASS -- do not fail "
-    "for low resolution alone. "
-    "No person/item added: support/water/scale/floor = na; still "
-    "check 4 and 5. Only clear violations are fail; if unsure "
+    "holding a child's hand as a stock pose). Added people/"
+    "items specifically: FAIL on plastic/glossy surfaces, "
+    "glowing or haloed edges, floating/pasted feel, or "
+    "sharpness/grain clearly inconsistent with the background "
+    "-- added things must look like they were really there, "
+    "matte and slightly worn, same light/colour temperature/"
+    "depth of field as the scene. Slight blur, grain and "
+    "muted phone-photo softness PASS -- do not fail for low "
+    "resolution alone. "
+    "8. weather: the hint names this slot's target weather and "
+    "the reference base_weather. FAIL if image 2 weather/light "
+    "still looks like the reference weather class (or a near "
+    "class), or the target weather is not obvious at "
+    "thumbnail size (sky/light colour, shadows, ground "
+    "wet/dry, colour temperature); indoor: FAIL if the "
+    "interior light state is not clearly different from the "
+    "reference. ALSO FAIL (copy/distinct): camera viewpoint, "
+    "weather AND subject position almost all the same as "
+    "image 1, i.e. it looks like the original photo copied "
+    "rather than a new shot of the same place. "
+    "9. people_fit: FAIL if added people do not belong to "
+    "this scene's function (unrelated profession/prop/"
+    "activity, random people in a private/small space), or a "
+    "group is incoherent/cloned/posing, or clearly more "
+    "people than intended in the hint. No people intended/"
+    "added: na. "
+    "No person/item added: support/water/scale/floor/"
+    "people_fit = na; still check 4, 5 and 8. Only clear "
+    "violations are fail; if unsure "
     "use uncertain, do not guess. Reply ONLY one JSON object: "
     '{{"env_seen":"indoor|outdoor|semi|unknown","people":0,'
     '"checks":{{"support":{{"result":"pass|fail|na|uncertain",'
     '"confidence":0.0,"evidence":"short Chinese"}},'
     '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
     '"new_structure":{{...}},"floor":{{...}},'
-    '"ai_look":{{...}}}}}}'
+    '"ai_look":{{...}},"weather":{{...}},'
+    '"people_fit":{{...}}}}}}'
 )
 
 
@@ -1700,10 +2159,17 @@ def _validate_review(raw):
     for name in _REVIEW_CHECKS:
         c = checks.get(name)
         if not isinstance(c, dict):
-            return None
+            if name in _REVIEW_NEW_CHECKS:
+                c = {"result": "uncertain", "confidence": 0,
+                     "evidence": "新检缺失，降为不确定"}
+            else:
+                return None
         result = str(c.get("result", "")).lower()
         if result not in ("pass", "fail", "na", "uncertain"):
-            return None
+            if name in _REVIEW_NEW_CHECKS:
+                result = "uncertain"
+            else:
+                return None
         try:
             conf = float(c.get("confidence", 0))
             if isinstance(c.get("confidence"), bool) or \
@@ -1863,7 +2329,7 @@ _INDOOR_COMMON_MULTI = (
 
 
 class FusionJob:
-    def __init__(self, job_id, workdir, mode="locked", gates_enabled=True,
+    def __init__(self, job_id, workdir, mode="merged", gates_enabled=True,
                  speed_tier="quality", plan_enabled=True):
         # Owner seq1508: gates always on, no switch (page/env/
         # param all ignored); they only flag needs_review and
@@ -1871,7 +2337,9 @@ class FusionJob:
         self.gates_enabled = True
         self.id = job_id
         self.dir = workdir
-        self.mode = mode if mode in ("locked", "multi") else "locked"
+        # .38 merged mode only: legacy locked/multi/illegal
+        # all map to merged (old pages/tests keep working).
+        self.mode = "merged"
         # .16: 稳质档 quality (Agnes 3-key race, CF hedge only)
         # is the default; 最快档 fast (CF-first) is opt-in.
         self.speed_tier = speed_tier if speed_tier in (
@@ -1925,7 +2393,7 @@ class FusionJob:
         self._gate_commit_hook = None
         self.cancel_event = threading.Event()
         self.t0 = None
-        shots = _v3.SHOTS if self.mode == "locked" else _v4.SHOTS
+        shots = _MERGED_FALLBACK_SHOTS
         # PHOTO_FIVE_PROVIDER really selects the primary engine
         # (Pickle seq1334: it was documented but hardcoded Agnes).
         # Default Agnes; ModelScope only when explicitly chosen or
@@ -2287,17 +2755,55 @@ class FusionJob:
         self._propagate_clean_base_review()
         self._persist_meta()
 
-    def _prompt(self, shot):
+    def _slot_weather(self, i):
+        plan = getattr(self, "_plan", None)
+        if plan and plan.get("weathers"):
+            return plan["weathers"][i]
+        return _FALLBACK_WEATHERS[i]
+
+    def _weather_camera_locks(self, i):
+        """WEATHER LOCK + CAMERA LOCK for slot i (.38): system-
+        assigned, appended after the shot sentence so they
+        override any light/camera the planner wrote. Redraw
+        of the same slot keeps the same weather/camera."""
+        plan = getattr(self, "_plan", None)
+        env = plan["env"] if plan else None
+        wid = self._slot_weather(i)
+        spec = _WEATHER_SPEC.get(wid, wid)
+        locks = (f" WEATHER LOCK ({wid}): {spec}. This weather "
+                 "must look obviously different from the "
+                 "reference weather at thumbnail size; override "
+                 "any conflicting light description above; "
+                 "relight the whole frame for it.")
+        if not plan:
+            locks += (" If the reference already looks like "
+                      "this weather, shift time/hue/wetness "
+                      "until thumbnail-clearly different. If "
+                      "the reference is indoor/no-sky, "
+                      "translate this to the equivalent "
+                      "interior light state and never invent "
+                      "sky/weather/outdoor scenery.")
+        cam = (_CAMERA_LOCKS_INDOOR if env == "indoor"
+               else _CAMERA_LOCKS)[i]
+        locks += (f" {cam}. Same place, same layout "
+                  "recognisable from the new viewpoint; sign "
+                  "text readable, never garbled; do not keep "
+                  "the reference camera angle.")
+        if not plan:
+            locks += (" Indoor room: move within the same "
+                      "room only, layout unchanged.")
+        return locks
+
+    def _prompt(self, shot, slot_idx=None):
         note = _scene.prompt_note(self.meta.get("scene_checklist") or {})
         plan = getattr(self, "_plan", None)
+        locks = (self._weather_camera_locks(slot_idx)
+                 if isinstance(slot_idx, int)
+                 and 0 <= slot_idx < 5 else "")
         if plan:
-            if plan["env"] == "indoor":
-                common = ((_INDOOR_COMMON_LOCKED + _v3.HARD_RULES
-                           + _v3.LOCKED_RULES)
-                          if self.mode == "locked" else
-                          (_INDOOR_COMMON_MULTI + _v3.HARD_RULES))
-            else:
-                common = _v3.KEEP if self.mode == "locked" else _v4.COMMON
+            common = (_MERGED_COMMON_INDOOR
+                      if plan["env"] == "indoor"
+                      else _MERGED_COMMON)
             _zones = "; ".join(
                 f"{z['element']}({z['surface']}, "
                 f"{'/'.join(z['actions'])})"
@@ -2322,8 +2828,8 @@ class FusionJob:
                      "window, counter) as they are; main subject, "
                      "structure and sign text untouched; do not add "
                      "or remove anything else on a whim.")
-            return common + shot + block + _ANTI_AI + note
-        return ((_v3.KEEP if self.mode == "locked" else _v4.COMMON)
+            return common + shot + block + locks + _ANTI_AI + note
+        return (_MERGED_COMMON
                 + shot
                 + " PHYSICAL PLACEMENT: add a person only if an "
                   "existing dry solid standing/sitting surface is "
@@ -2333,7 +2839,7 @@ class FusionJob:
                   "lotus leaves, tabletops, railings or roofs, and "
                   "never invent stairs/bridge/platform/doorway/"
                   "window/road/railing/steps to stand on."
-                + _ANTI_AI + note)
+                + locks + _ANTI_AI + note)
 
     def _plan_worker(self):
         t0 = time.monotonic()
@@ -2367,9 +2873,16 @@ class FusionJob:
                         "stand_zones": plan.get("stand_zones") or [],
                         "forbid_zones": plan.get("forbid_zones") or [],
                         "placements": plan.get("placements") or [],
+                        "base_weather": plan.get("base_weather"),
+                        "base_weather_unknown": plan.get(
+                            "base_weather_unknown"),
+                        "weathers": plan.get("weathers") or [],
                         "slots": plan["slots"]}
                     for i, txt in enumerate(plan["slots"]):
                         self.meta["slots"][i]["plan_shot"] = txt
+                        if plan.get("weathers"):
+                            self.meta["slots"][i]["weather"] = \
+                                plan["weathers"][i]
             else:
                 with self.lock:
                     self.meta["plan"] = {
@@ -2430,6 +2943,14 @@ class FusionJob:
                     return {"unverified": "review budget spent"}
                 hint = (plan.get("slots") or [""] * 5)[i][:160] \
                     if plan else shot_name
+                _pl = (plan.get("placements") or [{}] * 5)[i] \
+                    if plan else {}
+                hint += (f" [target_weather="
+                         f"{self._slot_weather(i)} "
+                         f"base_weather="
+                         f"{plan.get('base_weather') if plan else 'unknown'} "
+                         f"intended_people="
+                         f"{_pl.get('count') if _pl.get('person') else 0}]")
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
@@ -2518,7 +3039,8 @@ class FusionJob:
         return img, {"locked_band_mean_abs_diff":
                      round(float(abs(a - b).mean()), 2)}
 
-    def _agnes_plain(self, shot, slot=0, diag_sink=None, base=None):
+    def _agnes_plain(self, shot, slot=0, diag_sink=None, base=None,
+                     prompt=None):
         """Agnes whole-frame edit (30.3s measured), no paste-back.
 
         The old museum sign-region lockback paste was removed
@@ -2529,7 +3051,8 @@ class FusionJob:
         prov = _AG(timeout=55)
         try:
             return prov.edit(base if base is not None else self.base,
-                             self._prompt(shot), slot=slot)
+                             prompt if prompt is not None
+                             else self._prompt(shot), slot=slot)
         except Exception as e:
             if getattr(e, "kind", None) == "connect":
                 self._agnes_down_reason = str(e)[:200]
@@ -2566,6 +3089,9 @@ class FusionJob:
         Diag = earliest SUCCESSFUL attempt (Pickle seq1757),
         enriched with race counts (spawned / 429s)."""
         base = base if base is not None else self.base
+        prompt = self._prompt(
+            shot, slot if isinstance(slot, int)
+            and 0 <= slot < 5 else None)
         if name == "agnes":
             if self._agnes_down.is_set():
                 raise _ProviderError(
@@ -2584,7 +3110,7 @@ class FusionJob:
                 try:
                     img = self._agnes_plain(
                         shot, slot + _slots.take(), diag_sink=_d,
-                        base=base)
+                        base=base, prompt=prompt)
                     _record(True, _d[-1] if _d else None)
                     return img
                 except Exception:
@@ -2593,7 +3119,7 @@ class FusionJob:
             def _cf_call():
                 prov = _CF()
                 try:
-                    img = prov.edit(base, self._prompt(shot))
+                    img = prov.edit(base, prompt)
                     _record(True, getattr(prov, "last_diag", None))
                     return img
                 except Exception:
@@ -2707,13 +3233,13 @@ class FusionJob:
             self._bump_quota(name)
             prov = _CF()
             try:
-                return prov.edit(base, self._prompt(shot))
+                return prov.edit(base, prompt)
             finally:
                 self._diag_tls.diag = getattr(prov, "last_diag", None)
         if name == "modelscope":
             self._bump_quota(name)
-            return _MS(timeout=600).edit(base, self._prompt(shot))
-        return _MOCK().edit(base, self._prompt(shot))
+            return _MS(timeout=600).edit(base, prompt)
+        return _MOCK().edit(base, prompt)
 
     def _run_slot(self, i):
         """Single-flight per slot (Cue seq1367). Returns False at
@@ -2763,14 +3289,15 @@ class FusionJob:
                        "attempts",
                        "clean_base_needs_review", "_face_pre",
                        "visual_gate", "visual_gate_detail",
-                       "visual_ms"):
+                       "visual_ms", "base_thumb_diff"):
                 slot.pop(_k, None)
             if _auto == 0:
                 slot.pop("visual_history", None)
             slot["status"] = "running"
             slot["stage"] = "生成中"
             slot["started_at_ms"] = int(time.time() * 1000)
-            slot["prompt"] = self._prompt(shot)
+            slot["weather"] = self._slot_weather(i)
+            slot["prompt"] = self._prompt(shot, i)
             # Quarantine the previous image before regenerating (Cue
             # seq1355): a failed/in-progress redraw must never deliver,
             # gate, or zip the old slotN.jpg as if it were this round's.
@@ -2798,6 +3325,10 @@ class FusionJob:
         # clean_base_img mid-flight; later slots/redraws use it,
         # in-flight slots keep a consistent snapshot + gate base)
         _base_snap = getattr(self, "clean_base_img", None) or self.base
+        # Generation input gets the slot framing crop; gates
+        # keep _base_snap (original framing) as reference.
+        _gen_base = (_base_snap if self.provider_name == "mock"
+                     else _frame_base(_base_snap, i))
         # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
         # free engines in preference order (Agnes, Cloudflare,
         # ModelScope last). Explicit mock stays offline: no fallback
@@ -2829,7 +3360,7 @@ class FusionJob:
             self._diag_tls.diag = None
             try:
                 try:
-                    img = self._provider_edit(pname, shot, i, base=_base_snap)
+                    img = self._provider_edit(pname, shot, i, base=_gen_base)
                 except Exception as e:  # noqa: BLE001
                     slot["stage"] = "限流等待重试"
                     # Agnes 429: one short-backoff retry before
@@ -2844,7 +3375,7 @@ class FusionJob:
                     if self.cancel_event.is_set():
                         raise _ProviderError(
                             "cancelled", retryable=False)
-                    img = self._provider_edit(pname, shot, i, base=_base_snap)
+                    img = self._provider_edit(pname, shot, i, base=_gen_base)
                 # Atomic publish: a half-written file must never be
                 # served/zipped as a finished slot (Cue seq1355).
                 # Unique tmp per attempt (Cue seq1367): even a
@@ -2935,6 +3466,34 @@ class FusionJob:
                 # Metrics persist pass or fail (seq1457 P0).
                 slot["composition"] = _metrics or {
                     "status": "gate_error"}
+                # .38 anti-copy gate: output vs base 32x32
+                # thumbnail mean-abs-diff. Calibration: slot-
+                # pair threshold is 12 (measured obvious group
+                # min pair 28.8, subtle group max 4.1); base
+                # threshold starts at 10, indoor one notch
+                # lower (7, indoor/close-up diffs run small),
+                # both env-tunable. Mock returns a base copy
+                # by design and is exempt (labelled offline).
+                if _img is not None and \
+                        self.provider_name != "mock":
+                    try:
+                        _bd = thumbnail_pair_diffs_images(
+                            [_base_snap, _img])[0]["diff"]
+                        slot["base_thumb_diff"] = _bd
+                        _env = (getattr(self, "_plan", None)
+                                or {}).get("env")
+                        _thr = (_env_float(
+                            "PHOTO_FIVE_BASE_THUMB_MIN_INDOOR",
+                            7, 0, 30) if _env == "indoor"
+                            else _env_float(
+                                "PHOTO_FIVE_BASE_THUMB_MIN",
+                                10, 0, 30))
+                        if _bd < _thr:
+                            slot["gate_fails"].append(
+                                f"too_similar_to_base:"
+                                f"diff={_bd:.1f}")
+                    except Exception:
+                        pass
                 # .15: face gate here, parallel across slot
                 # threads; _apply_gates reuses it when the file
                 # identity still matches, else recomputes.
@@ -2956,7 +3515,8 @@ class FusionJob:
                 _doomed = [f for f in slot["gate_fails"]
                            if f.startswith(
                                ("bright_green_lockback",
-                                "original_person_residual"))]
+                                "original_person_residual",
+                                "too_similar_to_base"))]
                 _visual_hard = []
                 if _doomed and _auto < 1:
                     slot["visual_gate"] = "skipped_doomed"
@@ -3012,9 +3572,9 @@ class FusionJob:
                             "visual_gate_detail": slot.get(
                                 "visual_gate_detail")})
                         _fix = "".join(
-                            " " + _REVIEW_FIX[c]
-                            for c in _visual_hard
-                            if c in _REVIEW_FIX)
+                            " " + _REVIEW_FIX[c.split(":")[0]]
+                            for c in _auto_fails
+                            if c.split(":")[0] in _REVIEW_FIX)
                         if _visual_hard:
                             self._bump_variant(i)
                         self._persist_meta()
@@ -4235,13 +4795,14 @@ class Handler(BaseHTTPRequestHandler):
             job_id = uuid.uuid4().hex[:12]
             from urllib.parse import parse_qs
             qs = parse_qs(urlparse(self.path).query)
-            mode = qs.get("mode", ["locked"])[0]
+            mode = qs.get("mode", ["merged"])[0]  # .38: any
+            # legacy mode value maps to merged, never rejected
             tier = qs.get("tier", ["quality"])[0]
             plan = qs.get("plan", ["on"])[0]
-            if mode not in ("locked", "multi") or tier not in (
-                    "quality", "fast") or plan not in ("on", "off"):
+            if tier not in ("quality", "fast") or plan not in (
+                    "on", "off"):
                 return self._json(
-                    {"error": "mode/tier/plan 不合法"}, 400)
+                    {"error": "tier/plan 不合法"}, 400)
             for _old in list(JOBS.values()):
                 _old.cancel_event.set()  # .34 single active job
             job = FusionJob(job_id, os.path.join(JOBS_DIR, job_id),

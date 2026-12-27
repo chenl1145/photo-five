@@ -1,7 +1,7 @@
 import os, tempfile
 os.environ['PHOTO_FIVE_PROVIDER']='mock'
 import app
-for k in ['id=lb','openLb','Escape','ArrowRight','ArrowLeft','按新模式重跑整组','baseInfo','class=live']:
+for k in ['id=lb','openLb','Escape','ArrowRight','ArrowLeft','合并模式','baseInfo','class=live']:
     assert k in app.PAGE, k
 assert "textContent+=' · 首张" not in app.PAGE
 from PIL import Image

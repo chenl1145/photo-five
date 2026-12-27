@@ -320,9 +320,10 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
               shot_name="", original=None, expected_long=1024):
     """Return list of failed auto-gate ids (empty = pass).
 
-    composition_gate is locked-only (Pickle seq1403): multi mode
-    deliberately changes camera distance/angle, so scale drift
-    there is the assignment, not a defect."""
+    composition_gate is locked-only (Pickle seq1403): multi and
+    merged (.38, camera moves per slot) deliberately change
+    camera distance/angle, so scale drift there is the
+    assignment, not a defect."""
     fails = []
     a = _arr(img)
     h, w = a.shape[:2]
@@ -407,7 +408,7 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
             if metrics_out is not None:
                 metrics_out.update(_cm)
         elif metrics_out is not None:
-            metrics_out.update({"status": "skipped:multi_mode",
+            metrics_out.update({"status": f"skipped:{mode}_mode",
                                 "base_size": list(base.size),
                                 "out_size": [w, h]})
     return fails
