@@ -316,5 +316,22 @@ check(_f2.size == _grad.size
       "slot2 framing crop shifts frame")
 check(len(set(app._SLOT_FRAMING)) == 5, "five framings distinct")
 
+# --- QA178 fixes ---
+p_neg = app._validate_plan(dict(PLAN, light="晴朗无雾",
+                                base_weather="clear_morning"))
+check(p_neg["base_weather"] == "clear_morning",
+      "negation guard: 晴朗无雾 not fog")
+check("fog" not in app._assign_weathers("outdoor", "after_rain"),
+      "similar table symmetric: after_rain bans fog")
+check(not app._WHO_BAN_RE.search(
+    "an adult holding a coffee cup at the cafe counter"),
+    "who ban: holding coffee cup not banned")
+check(app._WHO_BAN_RE.search(
+    "an adult holding a child's hand"),
+    "who ban: holding child hand still banned")
+check(max(abs(a) for fr in app._SLOT_FRAMING for a in
+          (fr[0], fr[1], 1 - fr[2], 1 - fr[3])) <= 0.08,
+      "framing crop <=8% per edge (zones stay in frame)")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

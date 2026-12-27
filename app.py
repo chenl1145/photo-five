@@ -973,7 +973,12 @@ def _assign_weathers(env, base_weather):
     weather (.38). Deterministic pool order."""
     pool = (_WEATHER_POOL_IN if env == "indoor"
             else _WEATHER_POOL_OUT)
-    banned = _WEATHER_SIMILAR.get(base_weather, {base_weather})
+    banned = set(_WEATHER_SIMILAR.get(base_weather,
+                                      {base_weather}))
+    # symmetric closure (QA178): if X lists base as similar,
+    # X is banned for base too (after_rain<->fog)
+    banned |= {k for k, v in _WEATHER_SIMILAR.items()
+               if base_weather in v}
     picked = [wid for wid, _ in pool if wid not in banned][:5]
     if len(picked) < 5:  # cannot happen with current pools
         for wid, _ in pool:
@@ -1025,9 +1030,9 @@ _CAMERA_LOCKS_INDOOR = [
 # Deterministic per-slot crop of the generation input forces
 # a real viewpoint/framing shift; gates still compare against
 # the ORIGINAL base, so the shift counts toward anti-copy diff.
-_SLOT_FRAMING = [(0.0, 0.0, 1.0, 1.0), (0.12, 0.02, 1.0, 0.98),
-                 (0.08, 0.12, 0.92, 1.0), (0.0, 0.0, 0.88, 0.94),
-                 (0.06, 0.0, 0.96, 0.90)]
+_SLOT_FRAMING = [(0.0, 0.0, 1.0, 1.0), (0.08, 0.02, 1.0, 0.98),
+                 (0.06, 0.08, 0.94, 1.0), (0.0, 0.0, 0.92, 0.95),
+                 (0.05, 0.0, 0.97, 0.92)]
 
 
 def _frame_base(img, i):
@@ -1533,7 +1538,7 @@ _WHO_SCENE_WORDS = (
 )
 _WHO_BAN_RE = re.compile(
     r"(?i)backpack|holding (?:a |the )?child'?s hand|"
-    r"adult holding")
+    r"hand in hand with (?:a |the )?child")
 
 
 def _who_fallback(env, scene):
@@ -1601,7 +1606,16 @@ def _validate_plan(raw):
          (("冷白", "冷光", "阴天窗"), "indoor_cool"),
          (("明亮", "阳光窗", "日光充足"), "indoor_bright"))
     for _words, _cls in _kw:
-        if any(w in _light_txt for w in _words):
+        # negation guard (QA178): 晴朗无雾 must not match fog
+        def _hit(w):
+            _p = _light_txt.find(w)
+            while _p >= 0:
+                if not any(n in _light_txt[max(0, _p - 3):_p]
+                           for n in ("无", "没", "不", "非")):
+                    return True
+                _p = _light_txt.find(w, _p + 1)
+            return False
+        if any(_hit(w) for w in _words):
             if _cls != base_weather:
                 base_weather = _cls
                 base_weather_unknown = False
@@ -3480,6 +3494,12 @@ class FusionJob:
                         _bd = thumbnail_pair_diffs_images(
                             [_base_snap, _img])[0]["diff"]
                         slot["base_thumb_diff"] = _bd
+                        # QA178: crop shift alone must not pass
+                        # the gate; content change is measured
+                        # against the framed generation input
+                        _fd = thumbnail_pair_diffs_images(
+                            [_gen_base, _img])[0]["diff"]
+                        slot["framed_thumb_diff"] = _fd
                         _env = (getattr(self, "_plan", None)
                                 or {}).get("env")
                         _thr = (_env_float(
@@ -3488,12 +3508,15 @@ class FusionJob:
                             else _env_float(
                                 "PHOTO_FIVE_BASE_THUMB_MIN",
                                 10, 0, 30))
-                        if _bd < _thr:
+                        if _fd < _thr:
                             slot["gate_fails"].append(
                                 f"too_similar_to_base:"
-                                f"diff={_bd:.1f}")
-                    except Exception:
-                        pass
+                                f"diff={_fd:.1f}")
+                    except Exception as e:  # noqa: BLE001
+                        slot["base_thumb_error"] = (
+                            f"{type(e).__name__}:{e}")
+                        slot["gate_fails"].append(
+                            f"base_thumb_error:{e}")
                 # .15: face gate here, parallel across slot
                 # threads; _apply_gates reuses it when the file
                 # identity still matches, else recomputes.
