@@ -361,5 +361,43 @@ check("ONE different" in _j._weather_camera_locks(1),
 check("still check 4, 5, 8 and 10" in app._REVIEW_PROMPT,
       "review fallback includes traffic")
 
+# --- QA180 suggestions / .42-.43 assertions ---
+check("never crushed to" in app._WEATHER_SPEC["night"]
+      or "never crushed" in app._WEATHER_SPEC["night"],
+      "night spec readable shadows")
+check("water stays water" in app._MERGED_COMMON
+      and "never invent beach" in app._MERGED_COMMON,
+      "foreground surface lock in common")
+check("giant" in app._REVIEW_PROMPT
+      and "beach/shore" in app._REVIEW_PROMPT,
+      "review anchors: water invention + high-viewpoint giant")
+import error_rules as _er
+from PIL import Image as _I2
+import random as _rnd
+_rnd.seed(1)
+_tex = _I2.new("RGB", (200, 200))
+for _x in range(200):
+    for _y in range(200):
+        _v = _rnd.randint(0, 255)
+        _tex.putpixel((_x, _y), (_v, _v, _v))
+_flat = _I2.new("RGB", (200, 200), (120, 120, 120))
+check("vegetation_oil_smear" in _er.gate_slot(
+    _flat, _tex, mode="merged", weather="midday"),
+    "oil_smear fires in daylight")
+check("vegetation_oil_smear" not in _er.gate_slot(
+    _flat, _tex, mode="merged", weather="night"),
+    "oil_smear skipped at night")
+check("vegetation_oil_smear" in _er.gate_slot(
+    _flat, _tex, mode="merged", weather="warm_lamp"),
+    "oil_smear not exempt warm_lamp (narrowed)")
+_j2 = app.FusionJob("t43", "/tmp/pf-t43", "merged")
+_j2._plan = {"env": "outdoor", "scene": "山间步道",
+             "elements": ["步道"], "add_ok": [],
+             "remove_ok": ["无车辆", "无道路"],
+             "has_road": None, "has_vehicles": None,
+             "weathers": app._assign_weathers("outdoor", "overcast")}
+check("do NOT add any" in _j2._weather_camera_locks(1),
+      "traffic keyword negation guard")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

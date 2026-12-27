@@ -381,7 +381,7 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
         # in daylight-class weathers
         if bv > 50 and iv < bv * 0.18 and weather not in (
                 "night", "fog", "blue_hour", "dim_closing",
-                "night_lamp", "warm_lamp"):
+                "night_lamp"):
             fails.append("vegetation_oil_smear")
         # aspect distortion
         if abs((w / h) - (base.size[0] / base.size[1])) / (base.size[0] / base.size[1]) > 0.22:
