@@ -1045,6 +1045,30 @@ def _frame_base(img, i):
     return crop.resize((w, h), _Image.LANCZOS)
 
 
+# .40: per-slot traffic variants (owner: original car kept in
+# every shot reads as copy). Outdoor/semi only.
+_TRAFFIC_LOCKS = [
+    "TRAFFIC LOCK: remove ALL original vehicles; the road/"
+    "parking area is empty of cars in this shot",
+    "TRAFFIC LOCK: remove the original vehicles; ONE "
+    "different everyday car (different colour and model "
+    "from any reference vehicle) further away in a "
+    "different position, plate unreadable",
+    "TRAFFIC LOCK: remove the original vehicles; TWO "
+    "different everyday cars in different positions/colours "
+    "than the reference, plates unreadable, matte and "
+    "slightly dusty like real traffic",
+    "TRAFFIC LOCK: remove the original vehicles; no car "
+    "near the camera -- only a parked e-bike/bicycle in a "
+    "different spot than any reference vehicle, or distant "
+    "traffic only",
+    "TRAFFIC LOCK: remove the original vehicles; a "
+    "different vehicle type than the reference (e.g. "
+    "delivery van, taxi or bus) passing/parked in a "
+    "different position, plate unreadable, natural motion "
+    "or parked look matching the scene",
+]
+
 # Merged common (.38): scene identity locked like locked mode
 # (recognisable, no recompose/invent), camera moves like multi.
 # LOCKED_RULES (9) same-FOV conflicts and is NOT sent; (8)
@@ -1066,6 +1090,13 @@ _MERGED_COMMON = (
     "objects visible in the new frame keep their identity "
     "(they may be cropped or out of frame from the new "
     "viewpoint, never swapped for a different object). "
+    "EXCEPTION -- movable things are NOT fixed identity: "
+    "vehicles (cars, e-bikes, bicycles, buses), animals and "
+    "original people must NOT stay the same in the same "
+    "place; traffic follows the TRAFFIC LOCK below (original "
+    "vehicles removed or replaced by different everyday "
+    "vehicles in different positions/colours, plates "
+    "unreadable). "
     "Candid smartphone snapshot taken on the spot: people "
     "truly present, never pasted on, natural contact shadow, "
     "correct perspective scale, clothing detail visible, "
@@ -2015,11 +2046,11 @@ REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
                   "new_structure", "floor", "ai_look",
-                  "weather", "people_fit")
+                  "weather", "people_fit", "traffic")
 # .38 new checks: a verdict missing them (old mock / older
 # model habit) degrades those two to uncertain, never voids
 # the whole review; the original seven stay required.
-_REVIEW_NEW_CHECKS = ("weather", "people_fit")
+_REVIEW_NEW_CHECKS = ("weather", "people_fit", "traffic")
 _REVIEW_FIX = {
     "visual_support": "REDRAW FIX: place the subject only on an "
     "existing solid surface from the reference (existing floor, "
@@ -2063,6 +2094,11 @@ _REVIEW_FIX = {
     "further from the reference, and put the subject in a "
     "different position zone -- thumbnail-clearly different "
     "from the reference, never a copy of it.",
+    "visual_traffic": "REDRAW FIX: the same vehicle(s) as "
+    "the reference stayed in the same place/colour -- remove "
+    "all original vehicles and follow the TRAFFIC LOCK: "
+    "empty road or different everyday vehicles in different "
+    "positions/colours, plates unreadable.",
     "visual_new_structure": "REDRAW FIX: do NOT invent stairs, "
     "bridge, platform, door, window, road or railing; use only "
     "structures and surfaces already in the reference (existing "
@@ -2147,6 +2183,11 @@ _REVIEW_PROMPT = (
     "group is incoherent/cloned/posing, or clearly more "
     "people than intended in the hint. No people intended/"
     "added: na. "
+    "10. traffic: FAIL if a vehicle from image 1 (same "
+    "colour/model) is still in the same position in image 2 "
+    "-- vehicles are movable and must change/disappear "
+    "between shots. Different vehicles/positions/colours, "
+    "empty road, or no vehicles in image 1: pass/na. "
     "No person/item added: support/water/scale/floor/"
     "people_fit = na; still check 4, 5 and 8. Only clear "
     "violations are fail; if unsure "
@@ -2157,7 +2198,7 @@ _REVIEW_PROMPT = (
     '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
     '"new_structure":{{...}},"floor":{{...}},'
     '"ai_look":{{...}},"weather":{{...}},'
-    '"people_fit":{{...}}}}}}'
+    '"people_fit":{{...}},"traffic":{{...}}}}}}'
 )
 
 
@@ -2806,6 +2847,10 @@ class FusionJob:
         if not plan:
             locks += (" Indoor room: move within the same "
                       "room only, layout unchanged.")
+        if env != "indoor":
+            locks += (f" {_TRAFFIC_LOCKS[i]}. If the "
+                      "reference has no road/vehicles, ignore "
+                      "vehicles and keep the scene as is.")
         return locks
 
     def _prompt(self, shot, slot_idx=None):

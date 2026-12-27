@@ -333,5 +333,17 @@ check(max(abs(a) for fr in app._SLOT_FRAMING for a in
           (fr[0], fr[1], 1 - fr[2], 1 - fr[3])) <= 0.08,
       "framing crop <=8% per edge (zones stay in frame)")
 
+# --- .40 traffic: original vehicles must not stay ---
+check(len(set(app._TRAFFIC_LOCKS)) == 5
+      and all("remove" in t and "original vehicles" in t
+              for t in app._TRAFFIC_LOCKS),
+      "five traffic locks remove original vehicles")
+check("movable things are NOT fixed identity" in app._MERGED_COMMON,
+      "common: vehicles not fixed identity")
+check("traffic" in app._REVIEW_CHECKS
+      and "visual_traffic" in app._REVIEW_FIX
+      and "10. traffic" in app._REVIEW_PROMPT,
+      "review traffic check wired")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
