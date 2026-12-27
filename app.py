@@ -1867,8 +1867,8 @@ def _validate_plan(raw):
                 "action": "none", "who": None, "surface": None,
                 "position": None, "scale": None})
         clean_slots.append(
-            s.replace('backpack', 'shoulder bag')
-            .replace('Backpack', 'Shoulder bag') + lock)
+            re.sub(r'(?i)backpack|daypack|背包',
+                   'shoulder bag', s) + lock)
     if len(set(clean_slots)) < 5:
         # Duplicate sentences: replace dupes with safe lights
         # variants instead of discarding the whole plan (.34).
@@ -1899,7 +1899,8 @@ def _validate_plan(raw):
         "add_ok": [a for a in _plan_clean_list(
             raw.get("add_ok"), 5, ban=_SURFACE_BAN)
             if "背包" not in a
-            and "backpack" not in a.lower()],
+            and "backpack" not in a.lower()
+            and "daypack" not in a.lower()],
         "remove_ok": _plan_clean_list(
             raw.get("remove_ok"), 4,
             ban=_REMOVE_BAN + tuple(
@@ -2150,7 +2151,10 @@ _REVIEW_PROMPT = (
     "stones visible in image 1. A reflection is not support. "
     "3. scale: FAIL if a person/item is clearly giant or tiny "
     "versus doors, benches, railings, or extreme foreground "
-    "breaking perspective; also FAIL for furniture-proportion "
+    "breaking perspective; high-viewpoint/atrium shots: a "
+    "person on the floor below must be under ~12% of frame "
+    "height with feet planted on that floor -- FAIL a giant "
+    "or floating figure; also FAIL for furniture-proportion "
     "errors (sitting person floating above seat, feet not on "
     "floor, table/chair at wrong body height), shadow direction "
     "contradicting the light, missing contact shadow, wrong "
@@ -2166,7 +2170,11 @@ _REVIEW_PROMPT = (
     "structure absent from image 1: stairs, bridge, platform, "
     "ramp, door, window, road, railing, wall -- even if a person "
     "stands on it plausibly. Example fail: a new staircase built "
-    "beside an elevator to stand a person on. Allowed: people, "
+    "beside an elevator to stand a person on. Waterfront "
+    "scenes: FAIL an invented beach, bench, mooring "
+    "posts/piles or promenade furniture absent from image 1 "
+    "-- the water edge must stay as photographed. Allowed: "
+    "people, "
     "small movable items, light/weather (outdoor), removal of "
     "original people/clutter. In multi mode, if another "
     "viewpoint could plausibly reveal it, use uncertain. "
@@ -2405,6 +2413,30 @@ _INDOOR_COMMON_MULTI = (
     "in focus must match the reference exactly, never garbled. "
     "No watermark, no pasted-on look. "
 )
+
+
+_TRAFFIC_KW = ("马路", "街道", "车道", "停车", "汽车", "车辆",
+               "公路", "路口", "道路", "人行横道", "交通灯",
+               "街口", "road", "street", "car")
+
+
+def _traffic_keyword_ok(plan):
+    """QA180: keyword fallback when has_road/has_vehicles are
+    None. Scan scene/elements/add_ok only (remove_ok names what
+    to delete -- 'remove cars' must not allow adding them), and
+    a negation prefix (无车辆/无道路) must not hit."""
+    txt = " ".join([str(plan.get("scene", ""))]
+                   + list(plan.get("elements") or [])
+                   + list(plan.get("add_ok") or [])).lower()
+    for k in _TRAFFIC_KW:
+        p = txt.find(k)
+        while p >= 0:
+            if not any(n in txt[max(0, p - 3):p]
+                       for n in ("无", "没", "不", "非",
+                                 "no ", "not ")):
+                return True
+            p = txt.find(k, p + 1)
+    return False
 
 
 class FusionJob:
@@ -2883,17 +2915,7 @@ class FusionJob:
                     _traffic_ok = True
                 elif plan.get("has_road") is None and \
                         plan.get("has_vehicles") is None:
-                    _txt = " ".join(
-                        [str(plan.get("scene", ""))]
-                        + list(plan.get("elements") or [])
-                        + list(plan.get("add_ok") or [])
-                        + list(plan.get("remove_ok") or []))
-                    _traffic_ok = any(
-                        k in _txt for k in
-                        ("马路", "街道", "车道", "停车", "汽车",
-                         "车辆", "公路", "路口", "道路",
-                         "人行横道", "交通灯", "街口",
-                         "road", "street", "car"))
+                    _traffic_ok = _traffic_keyword_ok(plan)
             if _traffic_ok:
                 locks += (f" {_TRAFFIC_LOCKS[i % len(_TRAFFIC_LOCKS)]}.")
             else:
