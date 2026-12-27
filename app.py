@@ -2429,9 +2429,18 @@ def _traffic_keyword_ok(plan):
                    + list(plan.get("elements") or [])
                    + list(plan.get("add_ok") or [])).lower()
     for k in _TRAFFIC_KW:
+        if k.isascii():
+            m = re.search(r"\b" + k + r"\b", txt)
+            if not m:
+                continue
+            p = m.start()
+            _prev = txt[max(0, p - 12):p].split()[-2:]
+            if any(w in ("no", "not") for w in _prev):
+                continue
+            return True
         p = txt.find(k)
         while p >= 0:
-            if not any(n in txt[max(0, p - 3):p]
+            if not any(n in txt[max(0, p - 4):p]
                        for n in ("无", "没", "不", "非",
                                  "no ", "not ")):
                 return True

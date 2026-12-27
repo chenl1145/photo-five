@@ -399,5 +399,15 @@ _j2._plan = {"env": "outdoor", "scene": "山间步道",
 check("do NOT add any" in _j2._weather_camera_locks(1),
       "traffic keyword negation guard")
 
+check(not app._traffic_keyword_ok(
+    {"scene": "scarf carpet shop", "elements": [],
+     "add_ok": []}), "car word boundary: scarf/carpet no hit")
+check(app._traffic_keyword_ok(
+    {"scene": "a car park", "elements": [], "add_ok": []}),
+    "car word boundary: real car hits")
+check(not app._traffic_keyword_ok(
+    {"scene": "not a road here", "elements": [],
+     "add_ok": []}), "not negation reaches keyword")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

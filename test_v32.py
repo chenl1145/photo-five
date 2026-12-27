@@ -10,7 +10,7 @@ html = app.PAGE
 src = open("app.py", encoding="utf-8").read()
 for tok in ("g" + "lmInput", "g" + "lmSave", "/api/" + "g" + "lm-key"):
     assert tok not in src and tok not in html, tok
-assert open("VERSION").read().strip() == "2026.12.27.44"
+assert open("VERSION").read().strip() == "2026.12.27.45"
 
 img = Image.new("RGB", (64, 64), (10, 20, 30))
 job = app.FusionJob("v32", tempfile.mkdtemp(), "locked")
