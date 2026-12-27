@@ -1103,7 +1103,8 @@ _MERGED_COMMON = (
     "floor plane, never a giant figure floating in "
     "mid-air foreground. "
     "EXCEPTION -- movable things are NOT fixed identity: "
-    "vehicles (cars, e-bikes, bicycles, buses), animals and "
+    "vehicles (cars, e-bikes, bicycles, buses, boats/ships "
+    "in the foreground), animals and "
     "original people must NOT stay the same in the same "
     "place; traffic follows the TRAFFIC LOCK below when "
     "present (original "
@@ -2216,7 +2217,7 @@ _REVIEW_PROMPT = (
     "group is incoherent/cloned/posing, or clearly more "
     "people than intended in the hint. No people intended/"
     "added: na. "
-    "10. traffic: FAIL if a vehicle from image 1 (same "
+    "10. traffic: FAIL if a vehicle/boat from image 1 (same "
     "colour/model) is still in the same position in image 2 "
     "-- vehicles are movable and must change/disappear "
     "between shots. Different vehicles/positions/colours, "
@@ -2912,6 +2913,13 @@ class FusionJob:
         if not plan:
             locks += (" Indoor room: move within the same "
                       "room only, layout unchanged.")
+        # hard44 HK: night base + neon resisted day weathers
+        if plan and plan.get("base_weather") == "night" \
+                and wid not in ("night", "blue_hour"):
+            locks += (" DAYLIGHT OVERRIDE: this is a DAYTIME "
+                      "shot -- bright sky, daylight on every "
+                      "facade, neon/sign lights OFF and unlit, "
+                      "no night darkness anywhere in frame.")
         if env != "indoor":
             # QA179: vehicle-adding locks only when the plan
             # saw a road/vehicles (keyword fallback for old
@@ -2931,7 +2939,12 @@ class FusionJob:
                 locks += (" TRAFFIC LOCK: remove any "
                           "original vehicles; do NOT add any "
                           "car, van, bus, e-bike or bicycle -- "
-                          "this scene has no road for them.")
+                          "this scene has no road for them. "
+                          "Foreground boats/ships are movable "
+                          "too: remove them or replace with a "
+                          "different boat in a different "
+                          "position, never the same boat in "
+                          "the same place.")
         return locks
 
     def _prompt(self, shot, slot_idx=None):

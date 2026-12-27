@@ -409,5 +409,21 @@ check(not app._traffic_keyword_ok(
     {"scene": "not a road here", "elements": [],
      "add_ok": []}), "not negation reaches keyword")
 
+_j3 = app.FusionJob("t46", "/tmp/pf-t46", "merged")
+_j3._plan = {"env": "outdoor", "scene": "霓虹夜街",
+             "elements": ["道路"], "add_ok": [],
+             "remove_ok": [], "has_road": True,
+             "has_vehicles": True, "base_weather": "night",
+             "weathers": ["clear_morning", "fog", "golden",
+                          "after_rain", "overcast"]}
+check("DAYLIGHT OVERRIDE" in _j3._weather_camera_locks(0)
+      and "neon/sign lights OFF" in _j3._weather_camera_locks(0),
+      "night base day weather: daylight override")
+_j3._plan.update(has_road=False, has_vehicles=False,
+                 base_weather="midday")
+check("Foreground boats/ships are movable"
+      in _j3._weather_camera_locks(0),
+      "boats movable in removal-only lock")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
