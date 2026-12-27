@@ -2431,22 +2431,20 @@ def _traffic_keyword_ok(plan):
                    + list(plan.get("add_ok") or [])).lower()
     for k in _TRAFFIC_KW:
         if k.isascii():
-            # QA181: scan every hit -- "no car ... car lane"
-            # must still hit on the second, unnegated match
-            for m in re.finditer(r"\b" + k + r"s?\b", txt):
-                p = m.start()
-                _prev = txt[max(0, p - 12):p].split()[-2:]
-                if any(w in ("no", "not") for w in _prev):
-                    continue
-                return True
-            continue
-        p = txt.find(k)
-        while p >= 0:
+            m = re.search(r"\b" + k + r"\b", txt)
+            if not m:
+                continue
+            p = m.start()
+            _prev = txt[max(0, p - 12):p].split()[-2:]
+            if any(w in ("no", "not") for w in _prev):
+                continue
+            return True
+        for m in re.finditer(re.escape(k), txt):
+            p = m.start()
             if not any(n in txt[max(0, p - 4):p]
                        for n in ("无", "没", "不", "非",
                                  "no ", "not ")):
                 return True
-            p = txt.find(k, p + 1)
     return False
 
 
@@ -2915,30 +2913,23 @@ class FusionJob:
             locks += (" Indoor room: move within the same "
                       "room only, layout unchanged.")
         # hard44 HK: night base + neon resisted day weathers.
-        # QA181: full daylight override only for true day
-        # weathers, never indoor; golden/fog get an anti-night
-        # clause that does not fight dusk warmth / fog softness
-        if plan and env != "indoor" \
-                and plan.get("base_weather") == "night":
+        # QA181: full lights-off only for true day weathers;
+        # golden/fog keep dusk/weak-lamp reading.
+        if env != "indoor" and plan and \
+                plan.get("base_weather") == "night":
             if wid in ("clear_morning", "midday", "overcast",
                        "after_rain"):
                 locks += (" DAYLIGHT OVERRIDE: this is a "
-                          "DAYTIME shot -- bright sky, daylight "
-                          "on every facade, neon/sign lights OFF "
-                          "and unlit, no night darkness anywhere "
-                          "in frame.")
-            elif wid == "golden":
-                locks += (" ANTI-NIGHT: the reference is night; "
-                          "this slot is dusk, not night -- warm "
-                          "low sun still lighting facades, sky "
-                          "orange-pink and bright, neon/sign "
-                          "lights dim or off, no black night sky.")
-            elif wid == "fog":
-                locks += (" ANTI-NIGHT: the reference is night; "
-                          "this slot is pale foggy daylight -- "
-                          "bright grey-white fog, neon/sign "
-                          "lights OFF and unlit, no black night "
-                          "sky or night darkness.")
+                          "DAYTIME shot -- bright sky, "
+                          "daylight on every facade, "
+                          "neon/sign lights OFF and unlit, "
+                          "no night darkness anywhere.")
+            elif wid in ("golden", "fog"):
+                locks += (" DUSK OVERRIDE: not full night -- "
+                          "visible sky light (golden dusk or "
+                          "pale fog), facades lit by sky, "
+                          "neon/signs at most weakly on, "
+                          "never the reference night look.")
         if env != "indoor":
             # QA179: vehicle-adding locks only when the plan
             # saw a road/vehicles (keyword fallback for old
@@ -2959,10 +2950,11 @@ class FusionJob:
                           "original vehicles; do NOT add any "
                           "car, van, bus, e-bike or bicycle -- "
                           "this scene has no road for them.")
-            # QA181: boats are movable in every outdoor scene,
-            # road or not (riverfront road / harbour street)
-            locks += (" Foreground boats/ships are movable "
-                      "too: remove them or replace with a "
+            # QA181: boats movable in every outdoor scene,
+            # road or not (waterfront with road must not
+            # keep the same foreground boat)
+            locks += (" Foreground boats/ships are movable: "
+                      "remove them or replace with a "
                       "different boat in a different "
                       "position, never the same boat in "
                       "the same place.")

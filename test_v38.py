@@ -425,5 +425,20 @@ check("Foreground boats/ships are movable"
       in _j3._weather_camera_locks(0),
       "boats movable in removal-only lock")
 
+_j3._plan.update(has_road=True, base_weather="night",
+                 weathers=["golden", "fog", "clear_morning",
+                           "overcast", "after_rain"])
+check("DUSK OVERRIDE" in _j3._weather_camera_locks(0)
+      and "DAYLIGHT OVERRIDE" not in _j3._weather_camera_locks(0),
+      "golden from night: dusk not full daylight")
+check("DAYLIGHT OVERRIDE" in _j3._weather_camera_locks(2),
+      "clear_morning from night: daylight override")
+check("Foreground boats/ships are movable"
+      in _j3._weather_camera_locks(0),
+      "boats movable even with road")
+check(app._traffic_keyword_ok(
+    {"scene": "无道路但有马路", "elements": [], "add_ok": []}),
+    "finditer: second keyword hit after negation")
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
