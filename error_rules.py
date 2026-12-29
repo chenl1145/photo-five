@@ -37,6 +37,11 @@ ERROR_CLASSES = [
      "No picture-frame border, no white/dark edge line, no colour "
      "speckle patches; sky-to-canopy transition is continuous.",
      "auto:border_frame"),
+    ("dark_edge_wedge", "黑楔边/深色边框",
+     "Photo fills the frame edge to edge: no black wedge, "
+     "triangle or dark border band along any edge; scene "
+     "content continues to every edge.",
+     "auto:dark_edge_band"),
     ("head_top_bitten", "头顶咬发/削平",
      "Heads complete and round, hair top intact, never merged into "
      "signs/foliage/background behind.",
@@ -372,6 +377,85 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
                             a[:, 8:11].reshape(-1, 3), a[:, -11:-8].reshape(-1, 3)])
     if abs(ring.mean() - inner.mean()) > 55:
         fails.append("frame_white_edge")
+    # dark edge wedge (.55): a near-black band segment on
+    # one side against a clearly brighter inner strip --
+    # the extension-zone trapezoid traced as a black
+    # wedge/frame (v54 plaza slot5, water slot5). Per-side
+    # quarter segments, outer 3% band vs 7-13% inner
+    # strip. Calibrated on all 30 v54 general-run slots +
+    # 6 bases: hits plaza slot5 only, zero false positives
+    # (night/foreground-occlusion edges stay under the
+    # contrast bar). Flags needs_review only.
+    _bw = max(2, int(w * 0.03))
+    _bh = max(2, int(h * 0.03))
+    def _wedge(band, inner_strip, vertical):
+        hits = []
+        for k in range(4):
+            if vertical:
+                b = band[k * h // 4:(k + 1) * h // 4]
+                inn = inner_strip[k * h // 4:(k + 1) * h // 4]
+            else:
+                b = band[:, k * w // 4:(k + 1) * w // 4]
+                inn = inner_strip[:, k * w // 4:(k + 1) * w // 4]
+            if (float(b.mean()) < 40
+                    and float((b < 35).mean()) > 0.8
+                    and float(inn.mean()) > float(b.mean()) + 45):
+                hits.append(k + 1)
+        return hits
+    _wedge_hits = []
+    for _side, _band, _inner, _vert in (
+            ("L", gray[:, :_bw],
+             gray[:, int(w * 0.07):int(w * 0.13)], True),
+            ("R", gray[:, -_bw:],
+             gray[:, int(w * 0.87):int(w * 0.93)], True),
+            ("T", gray[:_bh, :],
+             gray[int(h * 0.07):int(h * 0.13), :], False),
+            ("B", gray[-_bh:, :],
+             gray[int(h * 0.87):int(h * 0.93), :], False)):
+        for _k in _wedge(_band, _inner, _vert):
+            _wedge_hits.append(f"{_side}{_k}")
+    if _wedge_hits:
+        fails.append("dark_edge_wedge:" + ",".join(_wedge_hits))
+    # .56 wide black frame (Pickle seq1981): the v55 night
+    # slot1 came back pillarboxed -- ~17% near-black columns
+    # on BOTH sides. The quarter-segment test above compares
+    # the outer 3% against a 7-13% inner strip, which is
+    # itself inside the black band, so no contrast fires.
+    # Measure the contiguous near-black run from each edge
+    # instead. Calibrated on general six classes (30 slots)
+    # + v55 rerun (20 slots) + 6 bases: target L=0.175
+    # R=0.164; every other frame max single side 0.057
+    # (legit foreground pillar) and no symmetric pair, so
+    # both-sides >=6% (or one side >=14%) with a brighter
+    # centre is zero-false-positive on the corpus.
+    def _dark_run(profile_mean, profile_dark):
+        n = 0
+        for m, d in zip(profile_mean, profile_dark):
+            if m < 40 and d > 0.8:
+                n += 1
+            else:
+                break
+        return n
+    _col_m, _col_d = gray.mean(axis=0), (gray < 35).mean(axis=0)
+    _row_m, _row_d = gray.mean(axis=1), (gray < 35).mean(axis=1)
+    _runs = {
+        "L": _dark_run(_col_m, _col_d) / max(w, 1),
+        "R": _dark_run(_col_m[::-1], _col_d[::-1]) / max(w, 1),
+        "T": _dark_run(_row_m, _row_d) / max(h, 1),
+        "B": _dark_run(_row_m[::-1], _row_d[::-1]) / max(h, 1),
+    }
+    _centre = float(gray[int(h * 0.35):int(h * 0.65) or None,
+                         int(w * 0.35):int(w * 0.65) or None].mean()) \
+        if h > 4 and w > 4 else float(gray.mean())
+    _wide = [f"{s}={_runs[s]:.2f}" for s in "LRTB"
+             if _runs[s] >= 0.14]
+    _pairs = [f"{a}{b}={_runs[a]:.2f}/{_runs[b]:.2f}"
+              for a, b in (("L", "R"), ("T", "B"))
+              if _runs[a] >= 0.06 and _runs[b] >= 0.06]
+    if (_wide or _pairs) and _centre > 45 \
+            and not _wedge_hits:
+        fails.append("dark_edge_wedge:wide:" +
+                     ",".join(_pairs + _wide))
     # texture smear vs base (same-size comparison, conservative)
     if base is not None:
         b = _arr(base.resize((w, h), Image.LANCZOS))
@@ -381,7 +465,8 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
         # in daylight-class weathers
         if bv > 50 and iv < bv * 0.18 and weather not in (
                 "night", "fog", "blue_hour", "dim_closing",
-                "night_lamp"):
+                "night_lamp", "night_rain", "night_fog",
+                "night_clear", "night_warm", "day_rain"):
             fails.append("vegetation_oil_smear")
         # aspect distortion
         if abs((w / h) - (base.size[0] / base.size[1])) / (base.size[0] / base.size[1]) > 0.22:

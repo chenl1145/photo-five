@@ -453,6 +453,33 @@ def _detr_person_count(img):
         return None
 
 
+def _people_count_fails(intended, detr):
+    """DETR count vs intended -> gate fail strings (.56,
+    Pickle seq1981). Moderate excess keeps the .55 redraw
+    path (people_count, in _doomed). An implausibly high
+    count (detr=32 on an empty slot, plaza/mountain/night
+    v55) is suspected DETR false positives on texture/
+    signs -- mark needs_review only (people_count_suspect,
+    NOT in _doomed, never redraws on a suspect number).
+    intended>0 keeps the +2 slack; detr=0 with people
+    intended marks people_missing (needs_review only --
+    DETR also misses small/back-view figures, so no redraw
+    on a zero either)."""
+    if detr is None:
+        return []
+    if intended > 0 and detr == 0:
+        return [f"people_missing:detr=0 intended={intended}"]
+    excess = detr - intended
+    if detr >= 16 and excess > 10:
+        return [f"people_count_suspect:detr={detr} "
+                f"intended={intended}"]
+    if (intended == 0 and detr >= 1) or \
+            (intended > 0 and detr > intended + 2):
+        return [f"people_count:detr={detr} "
+                f"intended={intended}"]
+    return []
+
+
 def _human_seg_fraction(img):
     """Fraction of frame covered by people (rembg u2net_human_seg,
     local/free, already used by pipeline._rembg_alpha). None when
@@ -850,17 +877,373 @@ def _pick_persona(env, count, action, used):
                                   f"{count} ordinary people", 1)
     used.add(generic)
     return generic
-_ANTI_AI = (
-    " REAL PHONE SNAPSHOT, NOT AI ART: candid unposed moment, "
-    "natural imperfect framing, slight phone grain and mild JPEG "
-    "softness, muted true-to-life colours (never oversaturated, "
-    "no HDR glow, no beauty filter, no plastic/waxy skin, no "
-    "over-sharpened edges, no cinematic poster look); real fabric "
-    "wrinkles and creases, ordinary worn clothing, natural skin "
-    "texture, flyaway hair, believable depth of field with "
-    "background slightly soft, light and shadow exactly as a "
-    "phone camera would record them. Slightly soft/low-resolution "
-    "is FINE and preferred over glossy AI perfection.")
+# .49 phone-snapshot finish (owner 2026-12-29 seq1911/1912,
+# Cue/Pickle seq1913/1914 fused): generation prompt speaks
+# phone-ISP, not AI-art. Deep depth of field (phones keep
+# almost everything in focus -- creamy bokeh is the giveaway),
+# honest exposure (highlights roll off, never blown into
+# HDR candy; shadows keep a little real sensor noise instead
+# of lifted-clean), no HDR glow / cinematic light / beauty
+# smoothing / plastic skin. Lens feel adapts to the scene
+# instead of one hard-coded focal length: indoor/close work
+# must not get wide-angle distortion, outdoor may carry the
+# slight wide feel of a phone main camera.
+_ANTI_AI_BASE = (
+    " REAL PHONE SNAPSHOT, NOT AI ART: candid unposed moment "
+    "as a phone camera's own processing would render it -- "
+    "deep depth of field, foreground to background essentially "
+    "all in focus, NO creamy bokeh or portrait-mode blur; "
+    "honest phone exposure: highlights roll off naturally and "
+    "never blow out into HDR candy, shadows stay a little "
+    "dark with faint real sensor noise, never lifted clean; "
+    "muted true-to-life colours, never oversaturated, no HDR "
+    "glow, no cinematic lighting or poster grade, no beauty "
+    "filter, no skin smoothing, no plastic/waxy skin, no "
+    "over-sharpened edges; natural imperfect framing, slight "
+    "phone grain and mild JPEG softness; real fabric wrinkles "
+    "and creases, ordinary worn clothing, natural skin "
+    "texture with pores, flyaway hair, light and shadow "
+    "exactly as a phone camera would record them. "
+    # .50 anti-cinematic (owner 2026-12-29 17:30): kill the
+    # film look explicitly, name the phone-auto traits that
+    # replace it.
+    "ABSOLUTELY NO cinematic look: no cinematic colour "
+    "grade, no teal-and-orange grade, no anamorphic flare, "
+    "no dramatic rim light, no shallow depth of field, no "
+    "portrait bokeh, no moody film contrast. Instead the "
+    "phone's own auto rendering: flat even auto exposure, "
+    "auto white balance with a slight colour cast allowed, "
+    "a slight tilt / imperfect horizon is allowed and "
+    "natural, ordinary snapshot composition -- NOT poster "
+    "composition, subject need not sit dead-centre. "
+    "Slightly soft/low-resolution is FINE and preferred "
+    "over glossy AI perfection.")
+_ANTI_AI_LENS_IN = (
+    " Lens feel: normal phone framing for an indoor/close "
+    "scene -- NO wide-angle distortion, verticals stay "
+    "straight, faces and furniture keep natural proportions.")
+_ANTI_AI_LENS_OUT = (
+    " Lens feel: a phone main camera outdoors -- a slight "
+    "wide-angle feel is natural, but no fisheye bending and "
+    "no stretched edges.")
+_ANTI_AI_LENS_NEUTRAL = (
+    " Lens feel: natural phone lens perspective matching "
+    "the scene -- no fisheye bending, no stretched edges, "
+    "proportions stay natural.")
+# Unknown-env / no-plan fallback uses the neutral lens line:
+# carrying both indoor and outdoor wording contradicted the
+# scene-adaptive rule (Cue seq1923).
+_ANTI_AI = _ANTI_AI_BASE + _ANTI_AI_LENS_NEUTRAL
+
+# .50 phone profiles (owner 2026-12-29 17:31: simulate
+# DIFFERENT phones shooting). One visual profile per slot,
+# bound to its camera position + weather in the prompt;
+# post noise sigma graded per profile (older phone = more
+# grain). Visual traits only -- no brand names, no fake
+# EXIF/model metadata written anywhere.
+_PHONE_PROFILES = [
+    ("flagship_clean",
+     "PHONE PROFILE flagship: clean sharp detail, accurate "
+     "colours, highlights controlled and never blown, "
+     "fine natural texture, low visible noise",
+     1.0, 4.0),
+    ("midrange_warm",
+     "PHONE PROFILE midrange: slightly warm colour "
+     "temperature, mild detail smearing in flat areas, "
+     "gentle sharpening halos on sign edges, ordinary "
+     "auto exposure",
+     1.6, 5.0),
+    ("older_soft",
+     "PHONE PROFILE older phone: softer detail, visibly "
+     "more sensor noise especially in shadows, narrower "
+     "dynamic range (brights clip sooner, shadows go "
+     "darker), slight colour dullness",
+     3.0, 9.0),
+    ("night_mode",
+     "PHONE PROFILE strong night mode: shadows lifted "
+     "brighter than the eye saw but keeping real grain, "
+     "local tone mapping flattening contrast, lights "
+     "slightly bloomed, colours a touch cool",
+     2.0, 6.0),
+    ("vivid_straight_out",
+     "PHONE PROFILE vivid straight-out-of-camera: "
+     "saturation a notch higher, punchier greens and "
+     "blues, still believable -- never candy HDR, skin "
+     "and stone stay natural",
+     1.2, 4.0),
+    ("cool_straight_out",
+     "PHONE PROFILE cool straight-out: cooler white balance, "
+     "bluish shadows, restrained saturation, crisp edges",
+     1.3, 4.0),
+    ("oversharpened_midrange",
+     "PHONE PROFILE over-sharpened midrange: aggressive edge "
+     "sharpening halos, crunchy texture, slight HDR tone "
+     "flattening, colours a touch hard",
+     1.5, 5.0),
+    ("heavy_smear_budget",
+     "PHONE PROFILE heavy-smear budget phone: strong noise "
+     "reduction smearing fine texture, waxy flat areas, "
+     "soft small text, muted colours",
+     2.6, 8.0),
+    ("hdr_visible",
+     "PHONE PROFILE visible HDR: lifted shadows and "
+     "compressed highlights with a slight halo around bright "
+     "edges, even but a little artificial tonality",
+     1.4, 5.0),
+    ("night_smear",
+     "PHONE PROFILE night smear: long-exposure night look, "
+     "smeared moving edges, brightened shadows, colour "
+     "noise in dark areas",
+     2.4, 7.0),
+    ("dull_business",
+     "PHONE PROFILE dull business phone: desaturated "
+     "conservative colours, flat contrast, plain auto "
+     "exposure, no vivid boost at all",
+     1.1, 4.0),
+    ("ultrawide_stretch",
+     "PHONE PROFILE ultrawide: wide field of view, edge "
+     "stretching at frame corners, converging verticals, "
+     "foreground exaggerated",
+     1.3, 4.0),
+    ("tele_compression",
+     "PHONE PROFILE telephoto compression: flatter "
+     "perspective, background elements look closer and "
+     "larger behind the subject, narrower field of view",
+     1.2, 4.0),
+    ("old_flagship",
+     "PHONE PROFILE old flagship: good colours and detail "
+     "but dated processing, slight magenta cast, highlights "
+     "clip a little sooner",
+     1.8, 6.0),
+    ("budget_purple_fringe",
+     "PHONE PROFILE budget phone: visible grain, purple "
+     "fringing on high-contrast edges, soft corners, "
+     "blotchy colour noise in shadows",
+     3.2, 9.0),
+    ("beauty_leaning",
+     "PHONE PROFILE beauty-leaning: skin and flat surfaces "
+     "smoothed, brighter exposure, soft glow on highlights, "
+     "colours sweetened a notch",
+     1.4, 5.0),
+    ("true_tone_natural",
+     "PHONE PROFILE true-tone natural: faithful colours, "
+     "gentle contrast, minimal processing look, honest "
+     "exposure like a careful snapshot",
+     1.0, 4.0),
+]
+
+
+def _pick_phone_profiles(seed):
+    """Random device shooting params per slot (.51 owner:
+    visual device info must be RANDOM, not fixed kinds).
+    Each slot independently draws a parameter combination --
+    focal feel mostly 23-28mm main, occasionally
+    13-16mm ultra-wide or 70-85mm tele, aperture depth, ISO grain (sigma
+    continuous), white-balance offset, saturation/contrast
+    tendency, sharpen-vs-smear, JPEG tier, dynamic range,
+    night-lift -- prompt assembled from params, post sigma
+    and JPEG quality driven by params. Seeded by job id:
+    same job reproducible, every round different. No brand/
+    model EXIF is ever written; _PHONE_PROFILES above is
+    only a parameter-range reference, not sampled."""
+    import hashlib as _hl
+    import random as _rnd
+    rng = _rnd.Random(int(_hl.sha256(
+        str(seed).encode()).hexdigest()[:12], 16))
+    # .54 focal<->viewpoint binding: telephoto 70-85mm only
+    # on close slots 2/5, ultra-wide only on wide slots
+    # 1/3/4. .55: every job guarantees at least one
+    # ultra-wide or tele slot (v54 plaza/mountain/night all
+    # drew five main-camera focals, no differentiation).
+    _focals = []
+    for slot in range(5):
+        _fr = rng.random()
+        if slot in (1, 4) and _fr > 0.65:
+            _focals.append(round(rng.uniform(70, 85), 1))
+        elif slot in (0, 2, 3) and _fr < 0.20:
+            _focals.append(round(rng.uniform(13, 16), 1))
+        else:               # main camera
+            _focals.append(round(rng.uniform(23, 28), 1))
+    if all(23 <= f <= 28 for f in _focals):
+        if rng.random() < 0.5:
+            _focals[rng.choice((1, 4))] = round(
+                rng.uniform(70, 85), 1)
+        else:
+            _focals[rng.choice((0, 2, 3))] = round(
+                rng.uniform(13, 16), 1)
+    out = []
+    for slot in range(5):
+        focal = _focals[slot]
+        aperture = rng.choice(["f/1.6", "f/1.8", "f/2.0",
+                               "f/2.2", "f/2.4", "f/2.8"])
+        sigma = round(rng.uniform(0.8, 3.2), 2)
+        iso = int(50 * (2 ** ((sigma - 0.8) / 0.8)))
+        wb = rng.randint(-600, 600)
+        sat = rng.randint(-10, 15)
+        con = rng.randint(-8, 10)
+        sharp = round(rng.uniform(0, 1), 2)
+        jpeg_q = rng.randint(84, 93)
+        dr = rng.choice(["narrow", "standard", "wide"])
+        night = round(rng.uniform(0, 1), 2)
+        params = {"focal_mm": focal, "aperture": aperture,
+                  "iso": iso, "sigma": sigma,
+                  "wb_offset_k": wb, "saturation_pct": sat,
+                  "contrast_pct": con, "sharpen": sharp,
+                  "jpeg_q": jpeg_q, "dynamic_range": dr,
+                  "night_lift": night}
+        desc = (
+            "PHONE DEVICE (randomised): "
+            f"{focal}mm-equivalent lens feel, {aperture} "
+            f"depth of field, ISO {iso} grain level, white "
+            f"balance shifted {wb:+d}K from neutral, "
+            f"saturation {sat:+d}%, contrast {con:+d}%, "
+            + ("strong sharpening with visible edge halos"
+               if sharp > 0.7 else
+               "heavy noise-reduction smearing of fine "
+               "texture" if sharp < 0.3 else
+               "moderate sharpening, mild smearing")
+            + f", {dr} dynamic range, JPEG quality "
+            f"{jpeg_q} compression character, night-lift "
+            f"{night:.2f} (multi-frame shadow brightening "
+            "only in dark scenes)"
+            + ("; TELEPHOTO COMPRESSION: narrow field of "
+               "view, subject large in frame, background "
+               "layers flattened/compressed toward the "
+               "subject, no wide-angle stretching"
+               if focal >= 70 else
+               "; ULTRA-WIDE: broad field of view, strong "
+               "foreground/background separation, slight "
+               "edge stretching"
+               if focal <= 16 else "") + ".")
+        out.append({"name": f"random_device_{slot + 1}",
+                    "desc": desc, "sigma": sigma,
+                    "clip": round(sigma * 3, 1),
+                    "jpeg_q": jpeg_q, "params": params})
+    return out
+
+def _anti_ai_for(env):
+    """Scene-adaptive anti-AI block: indoor gets the
+    no-distortion lens wording, outdoor/semi the slight-wide
+    wording, unknown env gets the neutral lens line."""
+    env = env.strip().lower() if isinstance(env, str) else None
+    if env == "indoor":
+        return _ANTI_AI_BASE + _ANTI_AI_LENS_IN
+    if env in ("outdoor", "semi"):
+        return _ANTI_AI_BASE + _ANTI_AI_LENS_OUT
+    return _ANTI_AI
+
+
+# .49 deterministic light phone-finish pipeline, applied
+# ONCE at slot publish (the only finished-image save point;
+# orig.jpg/clean_base are internal references, untouched).
+# Restrained by design: (a) barely-there luma noise so flat
+# areas stop looking airbrushed, (b) one JPEG re-encode at
+# phone-like quality 89 with 4:2:0 chroma subsampling,
+# (c) source metadata preserved as-is (icc_profile / exif /
+# comment explicitly passed through at save; nothing added,
+# nothing stripped, no fake camera EXIF). No added
+# blur, no heavy compression. Kill switch:
+# PHOTO_FIVE_PHONE_FINISH=off restores the legacy q94 save.
+def _phone_finish_enabled():
+    return os.environ.get(
+        "PHOTO_FIVE_PHONE_FINISH", "on").strip().lower() \
+        not in ("off", "0", "false", "no")
+
+
+def _phone_finish(img, sigma=1.2, clip=4.0):
+    """Return an RGB copy with deterministic micro luma
+    noise (sigma ~1.2/255, clipped at +-4). Same input image
+    -> same output (seed from a content thumbnail), so A/B
+    and redraw comparisons stay reproducible. Falls back to
+    a plain RGB copy if numpy is unavailable."""
+    out = img.convert("RGB")
+    try:
+        import zlib as _zlib
+
+        import numpy as _np
+        seed = _zlib.crc32(
+            out.resize((64, 64), _Image.LANCZOS).tobytes())
+        rng = _np.random.default_rng(seed)
+        noise = _np.clip(
+            rng.normal(0.0, sigma, (out.height, out.width)),
+            -clip, clip)
+        arr = _np.asarray(out).astype(_np.float32)
+        arr += noise[:, :, None]
+        out = _Image.fromarray(
+            _np.clip(arr, 0, 255).astype(_np.uint8), "RGB")
+    except ImportError:
+        pass  # numpy unavailable: plain RGB copy
+    except Exception as e:
+        print(f"photo-five: phone finish failed ({e!r}); "
+              "falling back to plain RGB", file=sys.stderr)
+    return out
+
+
+def _exposure_floor(img, mode):
+    """Shadow exposure floor (.54, Pickle seq1972): a
+    daytime slot must never render night-black shadows.
+    Deterministic shadow lift (LUT, dark pixels only) when
+    the frame is crushed: daytime strong lift, dusk/night
+    mild lift so shadow detail stays readable. Bright
+    frames pass through unchanged."""
+    out = img.convert("RGB")
+    try:
+        import numpy as _np
+        lum = _np.asarray(out.convert("L"), dtype=float)
+        dark_frac = float((lum < 25).mean())
+        mean = float(lum.mean())
+        if mode == "daytime":
+            if mean >= 85 and dark_frac <= 0.08:
+                return out
+            lift, knee = 0.38, 95.0
+        elif mode in ("dusk", "night"):
+            if dark_frac <= 0.18:
+                return out
+            # .55: gamma gain, not additive lift -- black
+            # stays black and shadows gain proportionally,
+            # so night frames brighten without the grey
+            # wash an additive lift painted over them.
+            x = _np.arange(256, dtype=float)
+            gamma = 0.80 if mode == "night" else 0.85
+            lut = 255.0 * (x / 255.0) ** gamma
+            lut = _np.clip(lut, 0, 255).astype(_np.uint8)
+            arr = _np.asarray(out)
+            return _Image.fromarray(lut[arr], "RGB")
+        else:
+            return out
+        x = _np.arange(256, dtype=float)
+        lut = x + _np.clip(knee - x, 0, None) * lift
+        lut = _np.clip(lut, 0, 255).astype(_np.uint8)
+        arr = _np.asarray(out)
+        return _Image.fromarray(lut[arr], "RGB")
+    except Exception as e:
+        print(f"photo-five: exposure floor failed ({e!r})",
+              file=sys.stderr)
+        return out
+
+
+def _save_slot_image(img, path, slot_idx=None, profile=None):
+    """Single finished-image encode. Pipeline on: micro
+    noise + JPEG q89 4:2:0, with source icc_profile / exif /
+    comment explicitly passed through (Pillow does not carry
+    them by default, and _phone_finish returns a fresh image
+    with empty info -- Cue seq1923 / Pickle seq1924). Off:
+    legacy save exactly as pre-.49 (true rollback)."""
+    if _phone_finish_enabled():
+        extra = {k: img.info[k] for k in
+                 ("icc_profile", "exif", "comment", "dpi")
+                 if img.info.get(k)}
+        _phone_finish(
+            _exposure_floor(
+                img, profile.get("exposure_mode")
+                if profile else None),
+            sigma=profile["sigma"] if profile else 1.2,
+            clip=profile["clip"] if profile else 4.0).save(
+            path, "JPEG", quality=(profile.get("jpeg_q", 89)
+                               if profile else 89),
+            subsampling=2, **extra)
+    else:
+        img.save(path, "JPEG", quality=94)
 
 # --- .38 merged mode (owner 2026-12-27: locked + multi in ONE
 # mode -- lock the scene identity, change camera per slot,
@@ -883,15 +1266,28 @@ _WEATHER_POOL_OUT = [
      "orange-pink sunset sky if visible, low warm backlight, "
      "long soft shadows toward camera, warm rim light on "
      "edges/hair, dry ground, colour temperature strongly warm"),
-    ("fog", "THICK FOG: pale grey-white fog swallowing the "
-     "background, visibility short, flat diffuse shadowless "
-     "light, desaturated cool grey palette, damp matte "
-     "surfaces, no blue sky anywhere"),
-    ("blue_hour", "BLUE HOUR: deep blue twilight whole frame, "
-     "dark blue sky with faint warm horizon band if visible, "
-     "scene lights on with warm glow against cool blue "
-     "ambient, foliage darkened, shadows soft and fading, "
-     "dry ground, phone night-photo grain"),
+    ("fog", "THICK FOG (.55 semantic lock, all must read at "
+     "thumbnail size): visibility clearly short -- distant "
+     "buildings/landmarks faded at least half into pale "
+     "grey-white mist, background detail visibly softer and "
+     "paler than the foreground (fog depth gradient), flat "
+     "diffuse shadowless light, desaturated cool grey "
+     "palette, damp matte surfaces, NO blue sky, NO hard "
+     "sun shadows, NO crisp clear-distance view anywhere; "
+     "a merely pale/overcast clear day is NOT fog"),
+    ("blue_hour", "BLUE HOUR (.55 semantic lock, all must "
+     "read at thumbnail size): dusk twilight AFTER sunset -- "
+     "sky (if visible) DEEP blue, never pale noon blue; "
+     "overall exposure clearly darker than daytime; scene "
+     "lamps/windows/signs ON with warm glow against the "
+     "cool blue ambient; only a faint warm band at the "
+     "horizon; foliage darkened, NO hard sunlight shadows, "
+     "NO bright daylight anywhere, dry ground, phone "
+     "night-photo grain; it is DUSK, not full night -- "
+     "scene detail stays readable in the blue ambient, "
+     "never crushed to night-black (.56: a day base "
+     "drawing blue_hour must not be pushed into a night "
+     "result the identity gate then fails)"),
     ("clear_morning", "CLEAR MORNING: fresh blue sky with a "
      "few white clouds if visible, crisp diagonal sunlight "
      "from the side, sharp short shadows, clean cool-neutral "
@@ -914,6 +1310,41 @@ _WEATHER_POOL_OUT = [
      "shadows directly under objects, bright washed sky if "
      "visible, neutral-white daylight, strong contrast, dry "
      "pale ground"),
+    # .55 day/night identity pools: extra DAY variants so a
+    # day base never needs a night slot to reach five, and
+    # NIGHT variants so a night base varies within night
+    # (rain/fog/clear/warm) instead of turning into day.
+    ("day_rain", "DAYTIME RAIN: rain visibly falling in "
+     "streaks, grey daylight sky if visible, ground/stone "
+     "wet with puddle reflections, droplets on surfaces, "
+     "muted cool daylight, no sun patches, no night "
+     "darkness -- it is clearly a rainy DAY"),
+    ("bright_haze", "BRIGHT HAZE: pale washed-out sky with "
+     "the sun a diffused disc, soft faint shadows, warm-"
+     "grey bright daylight, distance slightly hazed but "
+     "still readable, dry ground, clearly daytime"),
+    ("night_rain", "RAINY NIGHT: it stays NIGHT -- dark "
+     "sky, scene lit only by its lamps/signs/windows, rain "
+     "streaks in the light, ground mirror-wet with neon/"
+     "lamp reflections, droplets and drips, cool dark "
+     "ambient, phone night grain, shadow detail readable, "
+     "never daylight, never crushed pure black"),
+    ("night_fog", "FOGGY NIGHT: it stays NIGHT -- dark "
+     "fog swallowing the background, lamps/signs glowing "
+     "with halos in the mist, visibility short, foreground "
+     "clearer than the faded distance, cool dark ambient, "
+     "damp surfaces, never daylight, shadow detail "
+     "readable"),
+    ("night_clear", "CLEAR DEEP NIGHT: it stays NIGHT -- "
+     "dark clear sky, crisp lamp/sign light with hard "
+     "pools and deep shadow between, dry ground, cool "
+     "blue-black ambient, high contrast, phone night "
+     "grain, shadow detail readable, never daylight"),
+    ("night_warm", "WARM NIGHT: it stays NIGHT -- dark "
+     "sky, warm sodium/amber street lighting washing the "
+     "whole frame orange-warm, signs/lamps glowing warm, "
+     "dry ground, deep soft shadow, phone night grain, "
+     "shadow detail readable, never daylight"),
 ]
 _WEATHER_POOL_IN = [
     ("warm_lamp", "WARM LAMP LIGHT: room lit mainly by warm "
@@ -957,8 +1388,18 @@ _WEATHER_SIMILAR = {
     "fog": {"fog", "overcast", "after_rain"},
     "golden": {"golden"},
     "after_rain": {"after_rain", "overcast"},
-    "blue_hour": {"blue_hour", "night"},
-    "night": {"night", "blue_hour"},
+    # .55: blue_hour is the dusk bridge -- allowed from a
+    # night base (blue-hour variant) and night allowed
+    # from a blue-hour base; similarity no longer bans the
+    # pair, the base_light class gate below does the work.
+    "blue_hour": {"blue_hour"},
+    "night": {"night"},
+    "day_rain": {"day_rain", "after_rain"},
+    "bright_haze": {"bright_haze", "overcast"},
+    "night_rain": {"night_rain"},
+    "night_fog": {"night_fog"},
+    "night_clear": {"night_clear"},
+    "night_warm": {"night_warm"},
     "indoor_bright": {"bright_window", "cool_overcast_window",
                       "soft_diffuse_ceiling"},
     "indoor_cool": {"cool_overcast_window", "bright_window",
@@ -968,13 +1409,72 @@ _WEATHER_SIMILAR = {
 }
 _WEATHER_SPEC = dict(_WEATHER_POOL_OUT + _WEATHER_POOL_IN)
 # No-plan fallback five (env unknown): same contrast order.
+# .55: the day fallback carries no night slot; a night base
+# whose plan failed uses the night fallback (estimated
+# base_light), never the day five.
 _FALLBACK_WEATHERS = ["golden", "fog", "blue_hour",
                       "clear_morning", "after_rain"]
+_FALLBACK_WEATHERS_NIGHT = ["blue_hour", "night_rain",
+                            "night_fog", "night_clear",
+                            "night_warm"]
+# .55 day/night identity: every outdoor weather belongs to
+# a light class; assignment may only draw classes the
+# base's own light allows -- a night base stays night
+# (blue-hour bridge allowed), a day base never draws
+# night, a dusk base moves within dusk/night only.
+_WEATHER_LIGHT_CLASS = {
+    "clear_morning": "day", "midday": "day",
+    "overcast": "day", "fog": "day", "after_rain": "day",
+    "day_rain": "day", "bright_haze": "day",
+    "golden": "dusk", "blue_hour": "dusk",
+    "night": "night", "night_rain": "night",
+    "night_fog": "night", "night_clear": "night",
+    "night_warm": "night"}
+_ALLOWED_LIGHT_CLASSES = {
+    "day": {"day", "dusk"},
+    "dusk": {"dusk", "night"},
+    "night": {"night"}}
 
 
-def _assign_weathers(env, base_weather):
+def _base_light_of(base_weather, env=None):
+    """Light class of the base itself (.55)."""
+    if env == "indoor":
+        return {"indoor_dim": "night",
+                "indoor_warm": "dusk"}.get(base_weather,
+                                           "day")
+    return _WEATHER_LIGHT_CLASS.get(base_weather, "day")
+
+
+def _estimate_base_light(img):
+    """Pixel estimate for the no-plan fallback (.55): only
+    a clearly dark frame counts as night, so a dim indoor
+    room is not forced into outdoor night weathers."""
+    try:
+        import numpy as _np
+        arr = _np.asarray(
+            img.convert("RGB").resize((128, 128)), dtype=float)
+        lum = arr.mean(axis=2)
+        sat = arr.max(axis=2) - arr.min(axis=2)
+        # Lit night (neon street): dark ambient + saturated
+        # artificial light; a merely dark closeup (wet rock)
+        # has the darkness without the saturated lights and
+        # must not be forced into night weathers.
+        lit = float(((lum > 120) & (sat > 80)).mean())
+        if float(lum.mean()) < 45 and \
+                float((lum < 40).mean()) > 0.5:
+            return "night"
+        if float(lum.mean()) < 90 and \
+                float((lum < 40).mean()) > 0.20 and lit > 0.025:
+            return "night"
+    except Exception:
+        pass
+    return "day"
+
+
+def _assign_weathers(env, base_weather, base_light=None):
     """Five distinct weather ids, none same/near the base
-    weather (.38). Deterministic pool order."""
+    weather (.38), all inside the base's light identity
+    (.55). Deterministic pool order."""
     pool = (_WEATHER_POOL_IN if env == "indoor"
             else _WEATHER_POOL_OUT)
     banned = set(_WEATHER_SIMILAR.get(base_weather,
@@ -983,50 +1483,137 @@ def _assign_weathers(env, base_weather):
     # X is banned for base too (after_rain<->fog)
     banned |= {k for k, v in _WEATHER_SIMILAR.items()
                if base_weather in v}
-    picked = [wid for wid, _ in pool if wid not in banned][:5]
+    if env == "indoor":
+        allowed = None
+    else:
+        if base_light not in _ALLOWED_LIGHT_CLASSES:
+            base_light = _base_light_of(base_weather, env)
+        classes = _ALLOWED_LIGHT_CLASSES[base_light]
+        allowed = {wid for wid, _ in pool
+                   if _WEATHER_LIGHT_CLASS.get(wid) in classes}
+        if base_light == "night":
+            allowed.add("blue_hour")  # blue-hour bridge
+    picked = [wid for wid, _ in pool
+              if wid not in banned
+              and (allowed is None or wid in allowed)][:5]
     if len(picked) < 5:  # cannot happen with current pools
         for wid, _ in pool:
-            if wid not in picked:
+            if wid not in picked and \
+                    (allowed is None or wid in allowed):
                 picked.append(wid)
             if len(picked) == 5:
                 break
     return picked
 
 
-# Five camera positions (.38 merged): same place, new viewpoint
-# each slot -- with weather + people change, output must never
-# read as a copy of the base at thumbnail size.
+# Five camera positions (.38 merged, .50 owner 2026-12-29
+# 17:30: five OBVIOUSLY different viewpoints). Each slot
+# names where the photographer stands, which way the
+# subject shifts in frame, and the parallax cue (foreground
+# vs background relative shift) -- prompt-only "slight angle"
+# barely moved the edit model, so positions are mutually
+# exclusive and thumbnail-checkable: far-left / right-45 /
+# low-up / past-foreground-left / high-down-close.
 _CAMERA_LOCKS = [
-    "CAMERA LOCK: photographer stepped BACK and to the "
-    "front-left, wider establishing view at a slight angle, "
-    "more of the same scene in frame than the reference",
-    "CAMERA LOCK: medium shot from the RIGHT side at about "
-    "45 degrees, closer than the reference, scene elements "
-    "seen from their right flank",
-    "CAMERA LOCK: LOW camera near ground/floor level looking "
-    "slightly up, nearer subject scale, foreground surface "
-    "leading into the same scene",
-    "CAMERA LOCK: medium-wide from the LEFT, framed past an "
-    "existing foreground element already in the scene on the "
-    "left edge, deeper view into the same place",
-    "CAMERA LOCK: medium-close from the front-right, slightly "
-    "HIGHER than eye level looking gently down, tighter crop "
-    "on the same scene's main subject",
+    "CAMERA LOCK 1/5 EXTREME FAR WIDE: photographer walked "
+    "FAR BACK, at least twice the reference distance, wide "
+    "panoramic snapshot; main subject occupies only a SMALL "
+    "part of the frame (under a quarter of frame height) "
+    "right of centre, environment/street/sky dominate, "
+    "foreground ground stretches long toward camera, "
+    "viewpoint OBVIOUSLY different from the reference",
+    "CAMERA LOCK 2/5 CLOSE RIGHT SIDE: photographer close "
+    "in on the RIGHT at about 60 degrees; main subject "
+    "LARGE, filling most of frame height, seen in strong "
+    "side perspective with visible trapezoid foreshortening, "
+    "right flank dominant, front face compressed, subject "
+    "left of centre, viewpoint OBVIOUSLY different from "
+    "the reference",
+    "CAMERA LOCK 3/5 GROUND-LEVEL LOOKING UP: camera on "
+    "the ground/pavement close in, tilted UP; ground fills "
+    "the bottom HALF of frame, main subject towers into "
+    "the top half, strong upward perspective, verticals "
+    "lean back, sky visible above, viewpoint OBVIOUSLY "
+    "different from the reference",
+    "CAMERA LOCK 4/5 FOREGROUND OCCLUSION LEFT: an existing "
+    "foreground element (wall/post/plant already in scene) "
+    "occupies the LEFT QUARTER of frame, soft and close; "
+    "main subject smaller, right of centre behind it, deep "
+    "space between foreground and subject, strong parallax, "
+    "viewpoint OBVIOUSLY different from the reference",
+    "CAMERA LOCK 5/5 HIGH DOWN CLOSE: camera well above "
+    "head height close in, looking steeply DOWN; main "
+    "subject fills the lower frame edge to edge, ground "
+    "plane seen from above across the middle, tops of low "
+    "objects visible, background compressed at top, "
+    "viewpoint OBVIOUSLY different from the reference",
 ]
 _CAMERA_LOCKS_INDOOR = [
-    "CAMERA LOCK: photographer stepped back toward the room "
-    "entrance/corner, wider view of the same room and layout",
-    "CAMERA LOCK: from the RIGHT side of the same room at "
-    "about 45 degrees, medium shot, furniture seen from "
-    "their right flank",
-    "CAMERA LOCK: LOW camera near floor/table height looking "
-    "slightly up across the same room",
-    "CAMERA LOCK: from the LEFT side, framed past an "
-    "existing foreground fixture/furniture edge, deeper view "
-    "into the same room",
-    "CAMERA LOCK: medium-close from the front-right, "
-    "slightly higher than eye level, tighter crop on the "
-    "same room's main subject",
+    "CAMERA LOCK 1/5 FAR ENTRANCE: photographer at the "
+    "far entrance/corner, wide room view; main subject "
+    "SMALLER and right of centre but NEVER lost -- it "
+    "still occupies at least a third of frame height and "
+    "stays instantly recognisable (.55 subject floor: "
+    "indoor far expansion is capped, the room context "
+    "frames the subject, never swallows it), floor and "
+    "room around it, viewpoint OBVIOUSLY different from "
+    "the reference",
+    "CAMERA LOCK 2/5 CLOSE RIGHT SIDE: close in from the "
+    "RIGHT at about 60 degrees; main subject LARGE filling "
+    "frame height, strong side perspective/trapezoid "
+    "foreshortening, right flank dominant, left of centre, "
+    "viewpoint OBVIOUSLY different from the reference",
+    "CAMERA LOCK 3/5 FLOOR-LEVEL LOOKING UP: camera on "
+    "floor/low table tilted UP; floor/tabletop fills bottom "
+    "HALF, main subject towers into top half, ceiling "
+    "visible, viewpoint OBVIOUSLY different from reference",
+    "CAMERA LOCK 4/5 FOREGROUND OCCLUSION LEFT: existing "
+    "foreground fixture/furniture occupies LEFT QUARTER, "
+    "soft and close; main subject right of centre behind "
+    "it, deep space, strong parallax, viewpoint OBVIOUSLY "
+    "different from the reference",
+    "CAMERA LOCK 5/5 HIGH DOWN CLOSE: camera well above "
+    "head height close in, steeply DOWN; main subject fills "
+    "lower frame, floor plane/tabletops seen from above, "
+    "background compressed at top, viewpoint OBVIOUSLY "
+    "different from the reference",
+]
+
+# .55 closeup/no-environment camera locks: the subject
+# fills the frame and there is no surrounding scene to
+# expand into, so slots differ by crop angle, light and
+# focal feel only -- never by inventing a street, room or
+# landscape around the subject.
+_CAMERA_LOCKS_CLOSEUP = [
+    "CAMERA LOCK 1/5 CLOSEUP WIDER CROP: photographer "
+    "steps only slightly back; the main subject still "
+    "fills most of the frame (over 60% of frame height), "
+    "a narrow margin of the SAME material around it, "
+    "viewpoint OBVIOUSLY different from the reference",
+    "CAMERA LOCK 2/5 CLOSEUP CLOSE RIGHT SIDE: close in "
+    "from the RIGHT at about 60 degrees; main subject "
+    "LARGE filling frame height, strong side perspective/"
+    "trapezoid foreshortening, detail and texture large, "
+    "left of centre, viewpoint OBVIOUSLY different from "
+    "the reference",
+    "CAMERA LOCK 3/5 CLOSEUP LOW LOOKING UP: camera low "
+    "and close, tilted UP at the subject; the subject's "
+    "own base/material fills the bottom HALF, subject "
+    "towers into the top half, no sky or scenery invented "
+    "above it, viewpoint OBVIOUSLY different from the "
+    "reference",
+    "CAMERA LOCK 4/5 CLOSEUP FOREGROUND OCCLUSION LEFT: "
+    "an existing foreground detail of the same subject/"
+    "material occupies the LEFT QUARTER, soft and close; "
+    "main subject right of centre behind it, shallow "
+    "parallax, viewpoint OBVIOUSLY different from the "
+    "reference",
+    "CAMERA LOCK 5/5 CLOSEUP HIGH DOWN CLOSE: camera "
+    "above and close, steeply DOWN at the subject; main "
+    "subject fills the lower frame edge to edge, its top "
+    "surface seen from above, background is only more of "
+    "the same material compressed at top, viewpoint "
+    "OBVIOUSLY different from the reference",
 ]
 
 # .38 real-run fix: prompt-only CAMERA LOCK barely moved the
@@ -1034,9 +1621,21 @@ _CAMERA_LOCKS_INDOOR = [
 # Deterministic per-slot crop of the generation input forces
 # a real viewpoint/framing shift; gates still compare against
 # the ORIGINAL base, so the shift counts toward anti-copy diff.
+# .51: crop widened further (up to 22% an
+# edge, was 8%) matched to each camera lock -- slot2 crops
+# left (subject shifts left/closer), slot3 crops top (low
+# angle, ground leads), slot4 crops right (subject shifts
+# right past foreground), slot5 tightens all round (high
+# close). Subject safety: every crop still contains the
+# central subject zone x[0.15,0.85] y[0.20,0.85] whole, so
+# main subject / sign text is never cut (test_v50 asserts).
+# .51 Pickle seq1965: hard crops cut sign text (subject may
+# span x[0.02,0.98]); framing only trims ENVIRONMENT edges
+# <=8%, direction matched to each lock (slot3 low-up keeps
+# the top/sky, trims bottom; never crop into the subject).
 _SLOT_FRAMING = [(0.0, 0.0, 1.0, 1.0), (0.08, 0.02, 1.0, 0.98),
-                 (0.06, 0.08, 0.94, 1.0), (0.0, 0.0, 0.92, 0.95),
-                 (0.05, 0.0, 0.97, 0.92)]
+                 (0.02, 0.0, 0.98, 0.92), (0.0, 0.02, 0.92, 0.98),
+                 (0.03, 0.03, 0.97, 0.94)]
 
 
 def _frame_base(img, i):
@@ -1047,6 +1646,204 @@ def _frame_base(img, i):
     crop = img.crop((int(w * x0), int(h * y0),
                      int(w * x1), int(h * y1)))
     return crop.resize((w, h), _Image.LANCZOS)
+
+
+# .52 viewpoint pre-warp (owner 2026-12-29: five positions,
+# BIG span, instantly tellable). v51 prompt-only locks barely
+# moved the edit model (only slot4 read as a new position), so
+# the generation INPUT is now geometrically pre-transformed to
+# simulate the camera move and the model repaints/completes
+# the extension zones as the same scene. Quads are the base
+# image corners (TL,TR,BR,BL) in normalised canvas coords;
+# the whole base (incl. sign text) stays inside every quad --
+# nothing is cropped, extension zones are mirror-filled.
+_VIEWPOINT_QUADS = [
+    # 1 far wide: base ~62% centre-low (.53 up from 55% to
+    # keep big-sign glyphs), environment all round
+    ((0.19, 0.30), (0.81, 0.30), (0.81, 0.92), (0.19, 0.92)),
+    # 2 close right side: large, right side taller (trapezoid)
+    ((0.02, 0.12), (0.98, -0.06), (0.98, 1.04), (0.02, 0.92)),
+    # 3 ground-level up: narrow top, wide bottom, ground strip
+    # (.53 trapezoid moderated: v52 too extreme, extension
+    # zones got repainted as flat blue sky, subject floated)
+    ((0.13, 0.08), (0.87, 0.08), (1.00, 0.88), (0.00, 0.88)),
+    # 4 foreground left: base ~72% shifted right, left zone
+    ((0.27, 0.13), (0.99, 0.13), (0.99, 0.90), (0.27, 0.90)),
+    # 5 high down close: wide top, narrow bottom, pushed down
+    ((-0.02, 0.14), (1.02, 0.14), (0.86, 1.04), (0.14, 1.04)),
+]
+_EXT_CONT = (
+    " Extension zones MUST continue the SAME scene -- "
+    "same ground/street/buildings/walls flowing outward "
+    "in perspective; NEVER fill them with sky, flat solid "
+    "colour or blank emptiness; the trapezoid/border edge "
+    "must NOT be visible -- one seamless real photo.")
+_WARP_LOCKS = [
+    "VIEWPOINT PRE-WARP 1/5: the reference scene sits SMALL "
+    "in the centre-low of the frame; the blurred border zone "
+    "is NEW environment to complete -- extend the same place "
+    "outward (more street/ground/sky/buildings of the same "
+    "scene), keep the subject small and far, main text "
+    "complete with margin." + _EXT_CONT,
+    "VIEWPOINT PRE-WARP 2/5: the scene is LARGE and sheared "
+    "in side perspective from the right; repaint it as a "
+    "real close right-side viewpoint, right flank dominant, "
+    "complete any stretched edges naturally, main text "
+    "complete with margin, never cropped." + _EXT_CONT,
+    "VIEWPOINT PRE-WARP 3/5: the scene is trapezoid-warped "
+    "narrow-top/wide-bottom as from ground level looking up; "
+    "the bottom strip is NEW foreground ground/pavement to "
+    "complete leading to the subject, sky above, main text "
+    "complete with margin." + _EXT_CONT,
+    "VIEWPOINT PRE-WARP 4/5: the scene sits right of centre; "
+    "the left zone is NEW close foreground -- put an existing "
+    "scene element (wall/post/plant/fixture) large and soft "
+    "in the left quarter, subject behind it right of centre, "
+    "main text complete with margin." + _EXT_CONT,
+    "VIEWPOINT PRE-WARP 5/5: the scene is trapezoid-warped "
+    "wide-top/narrow-bottom and pushed down as from high "
+    "above looking down; complete the ground plane seen from "
+    "above, tops of low objects visible, main text complete "
+    "with margin, never cropped." + _EXT_CONT,
+]
+
+
+def _perspective_coeffs(dst, src):
+    """Coefficients mapping output(dst) -> input(src) for
+    PIL PERSPECTIVE transform. dst/src: 4 (x,y) corners."""
+    import numpy as _np
+    m = []
+    for (x, y), (u, v) in zip(dst, src):
+        m.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+        m.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+    a = _np.array(m, dtype=float)
+    b = _np.array([c for p in src for c in p], dtype=float)
+    return tuple(_np.linalg.solve(a, b))
+
+
+def _mirror_fill(img, w, h):
+    """Extension-zone fill: mirror-tiled, blurred base so the
+    model sees same-scene colours/texture to repaint."""
+    from PIL import ImageFilter as _IF
+    base = img.convert("RGB")
+    tile = _Image.new("RGB", (base.width * 2, base.height * 2))
+    tile.paste(base, (0, 0))
+    tile.paste(base.transpose(_Image.FLIP_LEFT_RIGHT),
+               (base.width, 0))
+    tile.paste(base.transpose(_Image.FLIP_TOP_BOTTOM),
+               (0, base.height))
+    tile.paste(base.transpose(_Image.ROTATE_180),
+               (base.width, base.height))
+    scale = max(w / tile.width, h / tile.height) * 1.05
+    tile = tile.resize((max(w, int(tile.width * scale)),
+                        max(h, int(tile.height * scale))),
+                       _Image.LANCZOS)
+    x = (tile.width - w) // 2
+    y = (tile.height - h) // 2
+    fill = tile.crop((x, y, x + w, y + h))
+    return _finish_fill(fill, w, h)
+
+def _finish_fill(fill, w, h):
+    from PIL import ImageFilter as _IF
+    # .53: directional streak blur + vignette so extension
+    # zones read as scene continuation (ground/building
+    # tones smeared outward), not blank/sky for the model
+    # to repaint flat (v52 slot3 blue-sky sticker look).
+    streak_h = fill.resize((max(8, w // 48), h),
+                           _Image.BILINEAR).resize(
+                               (w, h), _Image.BILINEAR)
+    streak_v = fill.resize((w, max(8, h // 48)),
+                           _Image.BILINEAR).resize(
+                               (w, h), _Image.BILINEAR)
+    fill = _Image.blend(fill, streak_h, 0.35)
+    fill = _Image.blend(fill, streak_v, 0.35)
+    fill = fill.filter(_IF.GaussianBlur(max(6, w // 48)))
+    # vignette: darken toward edges (scene falls off,
+    # never a bright flat border)
+    from PIL import ImageDraw as _ID, ImageEnhance as _IE
+    vig = _Image.new("L", (w, h), 0)
+    _ID.Draw(vig).ellipse((-w // 8, -h // 8, w + w // 8,
+                           h + h // 8), fill=255)
+    vig = vig.filter(_IF.GaussianBlur(max(12, w // 10)))
+    # .55: 0.72 painted a dark border the model traced
+    # as black wedges/frames; 0.86 keeps falloff gentle.
+    dark = _IE.Brightness(fill).enhance(0.86)
+    return _Image.composite(fill, dark, vig)
+
+
+
+def _edge_stretch_fill(warped, quad, w, h):
+    """Extension fill by stretching the warped scene's own
+    edge pixels outward (clamp sample coords into the quad):
+    side zones inherit building/street tones, bottom zone
+    ground tones -- never sky mirrored from the top (.53
+    slot3 blue-sky sticker root cause)."""
+    import numpy as _np
+    (tlx, tly), (trx, try_), (brx, bry), (blx, bly) = quad
+    ys = _np.arange(h, dtype=float)
+    xs = _np.arange(w, dtype=float)
+    def _lerp(y, y0, y1, x0, x1):
+        t = _np.clip((y - y0) / max(1e-6, y1 - y0), 0, 1)
+        return x0 + t * (x1 - x0)
+    left = _lerp(ys, tly, bly, tlx, blx)
+    right = _lerp(ys, try_, bry, trx, brx)
+    top = _lerp(xs, tlx, trx, tly, try_)
+    bottom = _lerp(xs, blx, brx, bly, bry)
+    sx = _np.clip(xs[None, :], left[:, None], right[:, None])
+    sy = _np.clip(ys[:, None], top[None, :], bottom[None, :])
+    arr = _np.asarray(warped)
+    fill = arr[sy.astype(int), sx.astype(int)]
+    return _finish_fill(_Image.fromarray(fill), w, h)
+
+
+_IDENTITY_QUAD = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0),
+                  (0.0, 1.0))
+
+
+def _quad_for(i, scene_scale="normal", env=None):
+    """Viewpoint quad for slot i, scaled by scene type
+    (.55). Closeup/no-environment: only 35% of the quad's
+    displacement from the full frame -- the extension
+    margin stays narrow so the model continues the
+    subject's own material instead of inventing a whole
+    street/scene around it (v54 stone-basin failure).
+    Indoor far slot1: 55% displacement, subject keeps
+    >=~75% of frame width/height (subject floor, v54
+    tea-room slot1 subject lost in expansion)."""
+    q = _VIEWPOINT_QUADS[i % 5]
+    if scene_scale == "closeup":
+        t = 0.35
+    elif env == "indoor" and i % 5 == 0:
+        t = 0.55
+    else:
+        return q
+    return tuple(
+        (ix + (x - ix) * t, iy + (y - iy) * t)
+        for (x, y), (ix, iy) in zip(q, _IDENTITY_QUAD))
+
+
+def _warp_base(img, i, scene_scale="normal", env=None):
+    """Deterministic viewpoint pre-transform of the generation
+    input for slot i (.52). Same canvas size; whole base kept
+    inside the quad (no text cropped); extension zones are
+    mirror-filled for the model to complete as environment.
+    .55: quad amplitude follows scene_scale/env (_quad_for)."""
+    w, h = img.size
+    quad = [(x * w, y * h)
+            for x, y in _quad_for(i, scene_scale, env)]
+    src = [(0, 0), (w, 0), (w, h), (0, h)]
+    coeffs = _perspective_coeffs(quad, src)
+    warped = img.convert("RGB").transform(
+        (w, h), _Image.PERSPECTIVE, coeffs, _Image.BICUBIC)
+    mask = _Image.new("L", (w, h), 255).transform(
+        (w, h), _Image.PERSPECTIVE, coeffs, _Image.BILINEAR)
+    # .53 feather the quad edge so no hard trapezoid rim
+    # survives for the model to trace as a sticker edge
+    from PIL import ImageFilter as _IF2
+    mask = mask.filter(_IF2.GaussianBlur(max(2, w // 160)))
+    canvas = _edge_stretch_fill(warped, quad, w, h)
+    canvas.paste(warped, (0, 0), mask)
+    return canvas
 
 
 # .40: per-slot traffic variants (owner: original car kept in
@@ -1202,6 +1999,9 @@ _PLAN_PROMPT = (
     '"has_road": bool (a road/street/parking area vehicles '
     'could use is visible), "has_vehicles": bool (any '
     'car/e-bike/bicycle/bus visible), '
+    '"has_water": bool (open water surface visible), '
+    '"narrow_pedestrian": bool (narrow alley/pedestrian '
+    'street a car cannot fit through), '
     '"light": short Chinese current light, '
     '"base_weather": the reference photo weather/light class, '
     "EXACTLY one of: outdoor/semi clear_morning|midday|"
@@ -1212,7 +2012,22 @@ _PLAN_PROMPT = (
     "no hard shadows (even at noon); midday=bright overhead "
     "sun with hard shadows; clear_morning=bright blue morning "
     "sun; fog=visible mist softening distance; after_rain=wet "
-    "reflective ground, no rain falling. " 
+    "reflective ground, no rain falling. "
+    '"base_light": "day"|"night"|"dusk" -- the base photo '
+    "own light identity: night = dark sky/ambient lit by "
+    "lamps/signs/windows; dusk = sunset/blue-hour twilight; "
+    "day = everything else (indoor: judge by window light). "
+    '"scene_scale": "closeup"|"normal"|"wide" -- closeup = '
+    "a subject/detail fills the frame with NO surrounding "
+    "environment to expand into (stone basin, teapot on a "
+    "table, flower, food, texture; no street/room/landscape "
+    "context visible); wide = landscape/plaza/whole building "
+    "with broad environment; normal = everything between. "
+    '"subject_material": short English phrase naming the '
+    "main subject dominant materials/surfaces (e.g. 'wet "
+    "grey rock, bamboo leaves and dark basin water', "
+    "'wooden tabletop, ceramic teapot and cups'), used to "
+    "continue the frame edges in closeup shots. "
     '"elements": up to 10 short Chinese names of EXISTING elements '
     "visible in the photo (ground, bridge, bench, elevator, counter, "
     "water, lotus leaves...), "
@@ -1668,6 +2483,22 @@ def _validate_plan(raw):
                 base_weather = _cls
                 base_weather_unknown = False
             break
+    # .55 base_light: planner judgement, forced consistent
+    # with the (keyword-corrected) base_weather outdoors --
+    # a night enum can never carry base_light=day into the
+    # weather assignment and turn the scene into daytime.
+    _bl = str(raw.get("base_light", "")).strip().lower()
+    if env != "indoor":
+        base_light = _base_light_of(base_weather, env)
+    elif _bl in ("day", "night", "dusk"):
+        base_light = _bl
+    else:
+        base_light = _base_light_of(base_weather, env)
+    _ss = str(raw.get("scene_scale", "")).strip().lower()
+    scene_scale = _ss if _ss in ("closeup", "normal",
+                                 "wide") else None
+    subject_material = " ".join(
+        str(raw.get("subject_material") or "").split())[:140]
     slots = raw.get("slots")
     if not isinstance(slots, list) or len(slots) != 5:
         return None
@@ -1738,6 +2569,17 @@ def _validate_plan(raw):
     forbid_surfaces = [f["surface"] for f in forbid_zones]
     zone_surfaces = " ".join(z["surface"].lower()
                              for z in zones.values())
+    if scene_scale is None:
+        # No-environment fallback (.55): nowhere for a
+        # person to stand outdoors = treat as closeup, so
+        # expansion stays narrow and material-bound rather
+        # than inventing surroundings. Indoor keeps normal
+        # (room context exists even without a stand zone).
+        scene_scale = ("closeup" if not zones
+                       and env != "indoor" else "normal")
+    if not subject_material:
+        subject_material = ", ".join(elements[:4]) or \
+            "the subject own material"
     clean_slots, placements, seen_za = [], [], set()
     person_slots = 0
     for i, (s_raw, p_raw) in enumerate(
@@ -1782,7 +2624,8 @@ def _validate_plan(raw):
             not _negated_before(s, mm.start())
             for mm in _PERSON_ON_FORBIDDEN_RE.finditer(s))
         bad = (
-            invented
+            (scene_scale == "closeup" and person)
+            or invented
             or on_forbidden
             or (person and zone is None)
             or (person and action not in (zone or {}).get(
@@ -1827,7 +2670,15 @@ def _validate_plan(raw):
                              str(raw.get("scene", "")))
             lock += (f" People in this slot (exactly {count} "
                      f"{'person' if count == 1 else 'people'}, "
-                     f"no more, no fewer): {who}. East Asian, "
+                     f"no more, no fewer): {who}. HARD COUNT "
+                     f"CAP (.55): at most {count} "
+                     f"{'person' if count == 1 else 'people'} "
+                     "in the ENTIRE frame including far "
+                     "background -- no extra tourists, "
+                     "passers-by, crowd or silhouettes "
+                     "anywhere; every original person/crowd "
+                     "from the reference is removed, only "
+                     "these remain. East Asian, "
                      "candid unposed posture, face turned "
                      "away/side/bowed, no clear front face; NOT "
                      "a lone back-view backpack template, NOT "
@@ -1855,11 +2706,15 @@ def _validate_plan(raw):
                 "anchors": zone.get("anchors", "")})
         else:
             lock = (" Placement lock: EMPTY SCENE, ZERO "
-                    "people in this shot -- nobody in "
+                    "people in this shot -- the frame is "
+                    "completely empty of people: nobody in "
                     "foreground, midground or far background, "
-                    "no distant pedestrians, no riders, no "
-                    "silhouettes, no faces in windows; the "
-                    "place itself is the subject")
+                    "no distant pedestrians, no tourists, no "
+                    "riders, no silhouettes, no faces in "
+                    "windows; remove ALL original people/"
+                    "crowd from the reference completely, "
+                    "every one of them; the place itself is "
+                    "the subject")
             if forbid_surfaces:
                 lock += ("; never place anything on "
                          + " or ".join(forbid_surfaces))
@@ -1889,11 +2744,20 @@ def _validate_plan(raw):
         "env": env,
         "base_weather": base_weather,
         "base_weather_unknown": base_weather_unknown,
-        "weathers": _assign_weathers(env, base_weather),
+        "base_light": base_light,
+        "scene_scale": scene_scale,
+        "subject_material": subject_material,
+        "weathers": _assign_weathers(env, base_weather,
+                                     base_light),
         "has_road": raw.get("has_road")
         if isinstance(raw.get("has_road"), bool) else None,
         "has_vehicles": raw.get("has_vehicles")
         if isinstance(raw.get("has_vehicles"), bool) else None,
+        "has_water": raw.get("has_water")
+        if isinstance(raw.get("has_water"), bool) else None,
+        "narrow_pedestrian": raw.get("narrow_pedestrian")
+        if isinstance(raw.get("narrow_pedestrian"), bool)
+        else None,
         "scene": str(raw.get("scene", ""))[:40],
         "light": str(raw.get("light", ""))[:40],
         "elements": elements,
@@ -2117,6 +2981,17 @@ _REVIEW_FIX = {
     "group with shared activity and natural spacing if "
     "several, different ages/clothing, no random unrelated "
     "people, no clones, no posing.",
+    "people_count": "REDRAW FIX: WRONG PEOPLE COUNT -- "
+    "remove every original person/crowd and every extra "
+    "person; the frame must be completely empty of people "
+    "if the intended count is 0, or contain exactly the "
+    "intended people and nobody else anywhere including "
+    "the far background.",
+    "dark_edge_wedge": "REDRAW FIX: remove the dark "
+    "wedge/border along the frame edge -- the photo fills "
+    "the whole frame edge to edge, scene content continues "
+    "to every edge, no black triangle, frame or vignette "
+    "border.",
     "too_similar_to_base": "REDRAW FIX: too similar to the "
     "reference photo: move the camera position/angle/"
     "distance clearly, push the assigned weather/light much "
@@ -2209,7 +3084,24 @@ _REVIEW_PROMPT = (
     "thumbnail size (sky/light colour, shadows, ground "
     "wet/dry, colour temperature); indoor: FAIL if the "
     "interior light state is not clearly different from the "
-    "reference. ALSO FAIL (copy/distinct): camera viewpoint, "
+    "reference. DAY/NIGHT IDENTITY (.55): if the hint "
+    "base_light=night, FAIL any daylight/sunset/blue-sky "
+    "result -- it must stay night (dark sky, lamps/signs "
+    "lit); if base_light=day, FAIL any full-night result "
+    "(black sky, scene lit only by lamps) -- but dusk "
+    "targets (golden/blue_hour) are NOT night and pass "
+    "the identity check when they read as dusk (.56: "
+    "generation spec and this judge pulled opposite ways "
+    "on day-base blue_hour). "
+    "Semantic criteria: target fog FAILs if distance is "
+    "crisp/clear or blue sky/hard shadows show (fog must "
+    "visibly shorten visibility); target blue_hour FAILs "
+    "if the sky is pale noon blue, exposure is daytime-"
+    "bright, lamps are off, or hard sun shadows show; "
+    "it also FAILs if crushed to full-night black with "
+    "no readable blue ambient (blue hour is deep-blue "
+    "dusk with lights on, detail readable). ALSO "
+    "FAIL (copy/distinct): camera viewpoint, "
     "weather AND subject position almost all the same as "
     "image 1, i.e. it looks like the original photo copied "
     "rather than a new shot of the same place. "
@@ -2218,11 +3110,15 @@ _REVIEW_PROMPT = (
     "activity, random people in a private/small space), or a "
     "group is incoherent/cloned/posing, or clearly more "
     "people than intended in the hint. Count only people: "
-    "ignore animals/birds/cats entirely. A few tiny distant "
-    "background passers-by do not count as over-count, but "
-    "one extra FOREGROUND/midground person still FAILs. "
+    "ignore animals/birds/cats entirely. COUNT IS HARD "
+    "(.55): count EVERY person in the whole frame including "
+    "tiny distant background figures and leftover original "
+    "crowd -- one extra FOREGROUND/midground person FAILs, "
+    "and a background crowd beyond the intended count "
+    "FAILs too; there is no distant-passer-by exemption. "
     "na ONLY when intended count is 0 AND image 2 has no "
-    "people at all; intended 0 with people present = FAIL. "
+    "people at all; intended 0 with people present = FAIL, "
+    "even one tiny distant figure. "
     "10. traffic: FAIL if a vehicle/boat from image 1 (same "
     "colour/model) is still in the same position in image 2 "
     "-- vehicles are movable and must change/disappear "
@@ -2477,6 +3373,7 @@ class FusionJob:
             "PHOTO_FIVE_PLAN", "on").strip().lower() not in (
             "off", "0", "none")
         self._plan = None
+        self._phone_picks = _pick_phone_profiles(job_id)
         self._plan_done = threading.Event()
         # Pickle seq1794: once slot wait times out (or job is
         # cancelled) the plan is aborted; a late worker result
@@ -2628,6 +3525,8 @@ class FusionJob:
                                     max(1, int(h * scale))),
                                _Image.LANCZOS) if scale < 1 else img
         self.orig = self.base.copy()
+        self._base_light_est = _estimate_base_light(self.base)
+        self.meta["base_light_est"] = self._base_light_est
         self._cleaned = False
         self.meta["base_size"] = list(self.base.size)
         self.meta["scene_checklist"] = _scene.analyze(self.base)
@@ -2885,7 +3784,22 @@ class FusionJob:
         plan = getattr(self, "_plan", None)
         if plan and plan.get("weathers"):
             return plan["weathers"][i]
+        # .55: plan failed on a night base -> night five,
+        # never the day fallback that erased night identity.
+        if getattr(self, "_base_light_est", "day") == "night":
+            return _FALLBACK_WEATHERS_NIGHT[i]
         return _FALLBACK_WEATHERS[i]
+
+    def _intended_people(self, i):
+        """Intended people count for slot i (.55 count
+        lock/gate): plan placement, else fallback stagger
+        1/0/3/0/2."""
+        plan = getattr(self, "_plan", None) or {}
+        _pl = plan.get("placements") or []
+        if i < len(_pl) and isinstance(_pl[i], dict):
+            return int(_pl[i].get("count") or 0) \
+                if _pl[i].get("person") else 0
+        return (1, 0, 3, 0, 2)[i]
 
     def _weather_camera_locks(self, i):
         """WEATHER LOCK + CAMERA LOCK for slot i (.38): system-
@@ -2909,8 +3823,101 @@ class FusionJob:
                       "translate this to the equivalent "
                       "interior light state and never invent "
                       "sky/weather/outdoor scenery.")
-        cam = (_CAMERA_LOCKS_INDOOR if env == "indoor"
+        _scale = (plan or {}).get("scene_scale")
+        cam = (_CAMERA_LOCKS_CLOSEUP if _scale == "closeup"
+               else _CAMERA_LOCKS_INDOOR if env == "indoor"
                else _CAMERA_LOCKS)[i]
+        _pick = self._phone_picks[i]
+        _desc = _pick['desc']
+        if wid in ("clear_morning", "midday", "overcast",
+                   "fog", "after_rain", "day_rain",
+                   "bright_haze", "indoor_bright",
+                   "indoor_cool", "soft_diffuse_ceiling",
+                   "bright_window", "cool_overcast_window"):
+            _desc = _desc.split(", night-lift")[0] + (
+                ", no night-lift in this daylight scene)")
+            _pick = dict(_pick, params=dict(
+                _pick["params"], night_lift=0.0))
+            self._phone_picks[i] = _pick
+        locks += (f" {_desc}. This phone "
+                  "profile's rendering must be visible "
+                  "alongside the weather and viewpoint.")
+        # .54 exposure floor (Pickle seq1972): v53 slot4
+        # (night weather + ISO63 + fg occlusion) crushed to
+        # night-black shadows against day-lit facades.
+        _day = wid in ("clear_morning", "midday", "overcast",
+                       "fog", "after_rain", "day_rain",
+                       "bright_haze", "golden",
+                       "bright_window",
+                       "cool_overcast_window",
+                       "soft_diffuse_ceiling",
+                       "mixed_lamp_daylight", "golden_window")
+        _mode = ("daytime" if _day else
+                 "dusk" if wid in ("blue_hour", "warm_lamp")
+                 else "night")
+        _pick = dict(self._phone_picks[i],
+                     exposure_mode=_mode)
+        self._phone_picks[i] = _pick
+        if _mode == "daytime":
+            locks += (" EXPOSURE FLOOR LOCK: this is a "
+                      "DAYTIME slot -- shadows NEVER "
+                      "night-black, shadow detail readable, "
+                      "sky (if visible) stays daytime "
+                      "blue/grey/golden, overall "
+                      "exposure like a normal phone daytime "
+                      "snapshot; no night darkness anywhere "
+                      "unless night weather is assigned.")
+        else:
+            locks += (" EXPOSURE FLOOR LOCK: even in "
+                      "dusk/night light, shadows are never "
+                      "crushed to pure black -- shadow "
+                      "detail stays readable, practical "
+                      "lights keep the scene legible, phone "
+                      "night-lift brightens the dark areas.")
+        locks += (" TEXT MARGIN LOCK: the main sign/text "
+                  "stays FULLY inside the frame with a clear "
+                  "margin on every side -- every character "
+                  "complete, never cropped by a frame edge, "
+                  "never touching the edge; pull back or "
+                  "shift the viewpoint rather than cut text.")
+        if _scale == "closeup":
+            _mat = (plan or {}).get("subject_material") or \
+                "the subject own material"
+            locks += (
+                f" VIEWPOINT PRE-WARP {i + 1}/5 CLOSEUP: "
+                "the extension margin is NARROW and must "
+                f"continue the SAME material ({_mat}) "
+                "flowing outward -- more of the same "
+                "surface/texture only; NEVER invent a "
+                "building, street, room, sky, landscape, "
+                "people, vehicles or any new scene element "
+                "around the subject; the subject keeps its "
+                "exact shape and fills the frame; slots "
+                "differ by crop angle, light and focal "
+                "feel only; no trapezoid/border edge "
+                "visible -- one seamless real photo.")
+        else:
+            locks += (f" {_WARP_LOCKS[i]}")
+        # .55 hard people-count lock on EVERY slot (plan or
+        # fallback): v54 mountain/plaza crowds ignored the
+        # placement sentence alone.
+        _cnt = self._intended_people(i)
+        if _cnt == 0:
+            locks += (" PEOPLE COUNT LOCK: ZERO people -- "
+                      "the frame is completely empty of "
+                      "people; remove ALL original people/"
+                      "crowd completely; no tourists, "
+                      "passers-by, riders, silhouettes or "
+                      "faces anywhere, foreground to far "
+                      "background.")
+        else:
+            locks += (f" PEOPLE COUNT LOCK: exactly "
+                      f"{_cnt} "
+                      f"{'person' if _cnt == 1 else 'people'}"
+                      " in the ENTIRE frame, no more -- "
+                      "remove all original people/crowd; "
+                      "no extra tourists, passers-by or "
+                      "background crowd anywhere.")
         locks += (f" {cam}. Same place, same layout "
                   "recognisable from the new viewpoint; sign "
                   "text readable, never garbled; do not keep "
@@ -2918,25 +3925,38 @@ class FusionJob:
         if not plan:
             locks += (" Indoor room: move within the same "
                       "room only, layout unchanged.")
-        # hard44 HK: night base + neon resisted day weathers.
-        # QA181: full lights-off only for true day weathers;
-        # golden/fog keep dusk/weak-lamp reading.
-        if env != "indoor" and plan and \
-                plan.get("base_weather") == "night":
-            if wid in ("clear_morning", "midday", "overcast",
-                       "after_rain"):
-                locks += (" DAYLIGHT OVERRIDE: this is a "
-                          "DAYTIME shot -- bright sky, "
-                          "daylight on every facade, "
-                          "neon/sign lights OFF and unlit, "
-                          "no night darkness anywhere.")
-            elif wid in ("golden", "fog"):
-                locks += (" DUSK OVERRIDE: not full night -- "
-                          "visible sky light (golden dusk or "
-                          "pale fog), facades lit by sky, "
-                          "neon/signs at most weakly on, "
-                          "never the reference night look.")
-        if env != "indoor":
+        # .55 day/night identity lock (replaces the old
+        # daylight override that turned night bases into
+        # day): assignment already draws only same-identity
+        # weathers; this lock stops the model drifting
+        # across the line anyway.
+        _bl = (plan or {}).get("base_light") or (
+            _base_light_of(plan.get("base_weather"), env)
+            if plan else getattr(self, "_base_light_est",
+                                 "day"))
+        if env != "indoor" and _bl == "night":
+            locks += (" NIGHT IDENTITY LOCK: the reference "
+                      "is a NIGHT scene and this shot stays "
+                      "at night -- dark sky/ambient, lamps/"
+                      "signs/windows lit and glowing, NO "
+                      "daylight, NO blue daytime sky, NO "
+                      "sunset; vary only the night weather "
+                      "above (rain/fog/clear/warm/blue-hour "
+                      "twilight). Sign text stays complete "
+                      "and legible, secondary signs never "
+                      "garbled or invented.")
+        elif env != "indoor" and _bl == "day":
+            locks += (" DAY IDENTITY LOCK: the reference "
+                      "is a DAY scene and this shot stays "
+                      "in daylight/dusk -- never full night "
+                      "darkness, never a black sky.")
+        if env != "indoor" and _scale == "closeup":
+            locks += (" TRAFFIC LOCK: closeup with no "
+                      "environment -- never add any car, "
+                      "van, bus, e-bike, bicycle, boat or "
+                      "person; only the subject and its own "
+                      "material exist in this frame.")
+        elif env != "indoor":
             # QA179: vehicle-adding locks only when the plan
             # saw a road/vehicles (keyword fallback for old
             # plans); no-road scenes (stairs/canal/torii)
@@ -2949,21 +3969,43 @@ class FusionJob:
                 elif plan.get("has_road") is None and \
                         plan.get("has_vehicles") is None:
                     _traffic_ok = _traffic_keyword_ok(plan)
-            if _traffic_ok:
+            _narrow = bool(plan and (
+                plan.get("narrow_pedestrian") or any(
+                    w in str(plan.get("scene", ""))
+                    for w in ("巷", "步行街", "老街",
+                              "alley"))))
+            if _traffic_ok and not _narrow:
                 locks += (f" {_TRAFFIC_LOCKS[i % len(_TRAFFIC_LOCKS)]}.")
+            elif _narrow:
+                locks += (" TRAFFIC LOCK: narrow pedestrian "
+                          "alley/street -- remove original "
+                          "vehicles; NEVER add a car, van or "
+                          "bus here, it cannot physically "
+                          "fit; at most a parked e-bike/"
+                          "bicycle if the reference had one.")
             else:
                 locks += (" TRAFFIC LOCK: remove any "
                           "original vehicles; do NOT add any "
                           "car, van, bus, e-bike or bicycle -- "
                           "this scene has no road for them.")
-            # QA181: boats movable in every outdoor scene,
-            # road or not (waterfront with road must not
-            # keep the same foreground boat)
-            locks += (" Foreground boats/ships are movable: "
-                      "remove them or replace with a "
-                      "different boat in a different "
-                      "position, never the same boat in "
-                      "the same place.")
+            # .51 Pickle seq1962: boats only where water
+            # exists -- a dry narrow alley grew a boat+car.
+            _has_water = bool(plan and (
+                plan.get("has_water") or any(
+                    w in str(e) for e in
+                    plan.get("elements", [])
+                    for w in ("water", "river", "lake",
+                              "pond", "水", "河", "湖", "池"))))
+            if _has_water:
+                locks += (" Foreground boats/ships are "
+                          "movable: remove them or replace "
+                          "with a different boat in a "
+                          "different position, never the "
+                          "same boat in the same place.")
+            else:
+                locks += (" NO BOAT LOCK: this scene has "
+                          "NO water -- never add any boat, "
+                          "ship or watercraft anywhere.")
         return locks
 
     def _prompt(self, shot, slot_idx=None):
@@ -3000,7 +4042,8 @@ class FusionJob:
                      "window, counter) as they are; main subject, "
                      "structure and sign text untouched; do not add "
                      "or remove anything else on a whim.")
-            return common + shot + block + locks + _ANTI_AI + note
+            return (common + shot + block + locks
+                    + _anti_ai_for(plan.get("env")) + note)
         return (_MERGED_COMMON
                 + shot
                 + " PHYSICAL PLACEMENT: add a person only if an "
@@ -3046,6 +4089,10 @@ class FusionJob:
                         "forbid_zones": plan.get("forbid_zones") or [],
                         "placements": plan.get("placements") or [],
                         "base_weather": plan.get("base_weather"),
+                        "base_light": plan.get("base_light"),
+                        "scene_scale": plan.get("scene_scale"),
+                        "subject_material": plan.get(
+                            "subject_material"),
                         "base_weather_unknown": plan.get(
                             "base_weather_unknown"),
                         "weathers": plan.get("weathers") or [],
@@ -3121,8 +4168,12 @@ class FusionJob:
                          f"{self._slot_weather(i)} "
                          f"base_weather="
                          f"{plan.get('base_weather') if plan else 'unknown'} "
+                         f"base_light="
+                         f"{plan.get('base_light') if plan else getattr(self, '_base_light_est', 'day')} "
+                         f"scene_scale="
+                         f"{plan.get('scene_scale') if plan else 'unknown'} "
                          f"intended_people="
-                         f"{_pl.get('count') if _pl.get('person') else 0}]")
+                         f"{self._intended_people(i)}]")
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
@@ -3497,10 +4548,15 @@ class FusionJob:
         # clean_base_img mid-flight; later slots/redraws use it,
         # in-flight slots keep a consistent snapshot + gate base)
         _base_snap = getattr(self, "clean_base_img", None) or self.base
-        # Generation input gets the slot framing crop; gates
+        # Generation input gets the slot viewpoint pre-warp; gates
         # keep _base_snap (original framing) as reference.
+        _plan_now = getattr(self, "_plan", None) or {}
         _gen_base = (_base_snap if self.provider_name == "mock"
-                     else _frame_base(_base_snap, i))
+                     else _warp_base(
+                         _base_snap, i,
+                         scene_scale=_plan_now.get(
+                             "scene_scale", "normal"),
+                         env=_plan_now.get("env")))
         # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
         # free engines in preference order (Agnes, Cloudflare,
         # ModelScope last). Explicit mock stays offline: no fallback
@@ -3555,13 +4611,16 @@ class FusionJob:
                 _tmp = os.path.join(
                     self.dir, f"slot{i + 1}.{uuid.uuid4().hex}.tmp.jpg")
                 try:
-                    img.save(_tmp, quality=94)
+                    _save_slot_image(img, _tmp, slot_idx=i,
+                                    profile=self._phone_picks[i])
                     os.replace(_tmp, os.path.join(self.dir,
                                                    f"slot{i + 1}.jpg"))
                 except Exception:
                     if os.path.exists(_tmp):
                         os.remove(_tmp)
                     raise
+                slot["phone_profile"] = self._phone_picks[i]["name"]
+                slot["phone_params"] = self._phone_picks[i]["params"]
                 slot["status"] = "done"
                 _diag_now = getattr(self._diag_tls, "diag", None) or {}
                 slot["provider"] = _diag_now.get("provider") or pname
@@ -3659,11 +4718,13 @@ class FusionJob:
                         _fd = thumbnail_pair_diffs_images(
                             [_gen_base, _img])[0]["diff"]
                         slot["framed_thumb_diff"] = _fd
-                        _env = (getattr(self, "_plan", None)
-                                or {}).get("env")
+                        _pln = getattr(self, "_plan", None) or {}
+                        _env = _pln.get("env")
                         _thr = (_env_float(
                             "PHOTO_FIVE_BASE_THUMB_MIN_INDOOR",
                             7, 0, 30) if _env == "indoor"
+                            or _pln.get("scene_scale")
+                            == "closeup"
                             else _env_float(
                                 "PHOTO_FIVE_BASE_THUMB_MIN",
                                 10, 0, 30))
@@ -3691,14 +4752,39 @@ class FusionJob:
                                 _st.st_size]}
                 except Exception:
                     slot.pop("_face_pre", None)
+                # .55 deterministic people-count gate: DETR
+                # count vs intended, EVERY slot incl. empty
+                # ones. Root cause of the v54 plaza leak:
+                # visual review was cancelled/unverified and
+                # people_fit silently never ran, leaving a
+                # crowded empty slot "done". DETR does not
+                # depend on the review judge or cancel state.
+                _intended = self._intended_people(i)
+                slot["intended_people"] = _intended
+                _pdetr = None
+                if _img is not None and (
+                        self.provider_name != "mock"
+                        or DETR_FN is not None):
+                    _pdetr = _detr_person_count(_img)
+                slot["people_detr"] = _pdetr
+                # .56: suspect-high / missing-zero counts
+                # flag needs_review only; moderate excess
+                # keeps the redraw path (see helper).
+                slot["gate_fails"].extend(
+                    _people_count_fails(_intended, _pdetr))
                 # (.25) visual review gate, in-slot parallel.
                 # Skip when this image is already doomed to the
                 # existing auto redraw (save quota + seconds).
+                # .56: exact people_count: only -- the
+                # suspect/missing variants must not redraw
+                # (startswith("people_count") would catch
+                # people_count_suspect too).
                 _doomed = [f for f in slot["gate_fails"]
                            if f.startswith(
                                ("bright_green_lockback",
                                 "original_person_residual",
-                                "too_similar_to_base"))]
+                                "too_similar_to_base",
+                                "people_count:"))]
                 _visual_hard = []
                 if _doomed and _auto < 1:
                     slot["visual_gate"] = "skipped_doomed"
@@ -3739,6 +4825,22 @@ class FusionJob:
                                       + _verdict["uncertain"]):
                             if _code not in slot["gate_fails"]:
                                 slot["gate_fails"].append(_code)
+                else:
+                    # .55: cancelled before review -- record
+                    # it, never leave visual_gate absent
+                    # (v54 plaza slots 1-4) reading as pass.
+                    slot["visual_gate"] = "unverified"
+                    slot["visual_gate_detail"] = {
+                        "unverified": "review cancelled"}
+                # .55: an EMPTY slot whose people check
+                # could not be verified by either judge or
+                # DETR is needs_review, never silent done.
+                if (_intended == 0 and _pdetr is None
+                        and slot.get("visual_gate")
+                        == "unverified"
+                        and self.provider_name != "mock"):
+                    slot["gate_fails"].append(
+                        "people_fit_unverified")
                 if slot["gate_fails"]:
                     slot["status"] = "needs_review"
                     # seq1491 + .25: bright-green / residual /
