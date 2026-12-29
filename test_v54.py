@@ -74,6 +74,6 @@ for i in range(5):
               "slot4 night shadow floor wording")
 ver = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "VERSION")).read().strip()
-check(ver == "2026.12.29.56", f"VERSION {ver}")
+check(ver == "2026.12.29.58", f"VERSION {ver}")
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

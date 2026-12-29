@@ -156,9 +156,9 @@ job._plan = dict(pn, env="outdoor", has_road=True,
 lk = job._weather_camera_locks(0)
 check("NIGHT IDENTITY LOCK" in lk and "NO daylight" in lk,
       "night identity lock in prompt")
-check("PEOPLE COUNT LOCK: exactly 2 people" in lk
-      and "no extra tourists" in lk,
-      "person slot hard count lock")
+check("PEOPLE COUNT LOCK: ZERO people" in lk
+      and "no tourists" in lk,
+      "zero-people count lock (.57)")
 lk0 = job._weather_camera_locks(1)
 check("PEOPLE COUNT LOCK: ZERO people" in lk0
       and "empty of people" in lk0,
@@ -177,9 +177,8 @@ check("EMPTY SCENE, ZERO" in pc["slots"][0]
       and "empty of people" in pc["slots"][0]
       and "remove ALL original people" in pc["slots"][0],
       "empty placement lock wording")
-check("HARD COUNT CAP" in pd["slots"][0]
-      and "at most 2 people" in pd["slots"][0],
-      "person placement count cap wording")
+check("EMPTY SCENE, ZERO" in pd["slots"][0],
+      "zero-people placement lock (.57)")
 
 # --- 4 weather semantics ---
 check("visibility clearly short" in app._WEATHER_SPEC["fog"]
@@ -258,6 +257,6 @@ check(_s2.get("people_detr") == 3
 
 ver = open(os.path.join(os.path.dirname(
     os.path.abspath(__file__)), "VERSION")).read().strip()
-check(ver == "2026.12.29.56", f"VERSION {ver}")
+check(ver == "2026.12.29.58", f"VERSION {ver}")
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

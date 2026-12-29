@@ -81,7 +81,7 @@ body.over{outline:3px dashed #4da3ff;outline-offset:-10px}
 .card img{cursor:zoom-in}#lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9;text-align:center}#lb img{max-width:96vw;max-height:90vh;margin-top:3vh}#lb .cap{color:#ddd;margin-top:8px}
 </style>
 <h2>photo-five · 上传底图，生成五张 <span class=st>版本 __VERSION__</span> <span class=st id=upd></span> <button id=updCheck>立即检测更新</button> <button id=stopSvc>停止服务</button></h2>
-<p class=st>生成图，非实拍。任意类型底图通用。合并模式：锁场景（建筑/招牌/主体/布局认得出、不重构图不发明）+ 五张换机位（左右/远近/高低角度各异）+ 五张天气明显不同且都不同于底图，整图联动重打光；人物按场景生成、东亚长相默认、可模糊、可一群人、无清晰正脸，融合自然不贴片；手机随手一拍的效果为准。</p>
+<p class=st>生成图，非实拍。任意类型底图通用。合并模式：锁场景（建筑/招牌/主体/布局认得出、不重构图不发明）+ 五张换机位（左右/远近/高低角度各异）+ 五张天气明显不同且都不同于底图，整图联动重打光；不生成人物：五张全部零人物，底图原有的人也全部去掉，场景空无一人；手机随手一拍的效果为准。</p>
 <p>档位：
 <label><input type=radio name=tier value=quality checked> 稳质档（默认，Agnes 三 key 齐发优先，Cloudflare 只兜底）</label>
 <label><input type=radio name=tier value=fast> 最快档（Cloudflare 先发竞速，快但画质弱）</label></p>
@@ -898,11 +898,10 @@ _ANTI_AI_BASE = (
     "dark with faint real sensor noise, never lifted clean; "
     "muted true-to-life colours, never oversaturated, no HDR "
     "glow, no cinematic lighting or poster grade, no beauty "
-    "filter, no skin smoothing, no plastic/waxy skin, no "
+    "filter, no plastic/waxy surfaces, no "
     "over-sharpened edges; natural imperfect framing, slight "
-    "phone grain and mild JPEG softness; real fabric wrinkles "
-    "and creases, ordinary worn clothing, natural skin "
-    "texture with pores, flyaway hair, light and shadow "
+    "phone grain and mild JPEG softness; real surface "
+    "texture and wear, light and shadow "
     "exactly as a phone camera would record them. "
     # .50 anti-cinematic (owner 2026-12-29 17:30): kill the
     # film look explicitly, name the phone-auto traits that
@@ -1800,7 +1799,8 @@ _IDENTITY_QUAD = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0),
                   (0.0, 1.0))
 
 
-def _quad_for(i, scene_scale="normal", env=None):
+def _quad_for(i, scene_scale="normal", env=None,
+              text_dense=False):
     """Viewpoint quad for slot i, scaled by scene type
     (.55). Closeup/no-environment: only 35% of the quad's
     displacement from the full frame -- the extension
@@ -1813,6 +1813,11 @@ def _quad_for(i, scene_scale="normal", env=None):
     q = _VIEWPOINT_QUADS[i % 5]
     if scene_scale == "closeup":
         t = 0.35
+    elif text_dense and i % 5 == 0:
+        # .58 text-dense base: far slot shrink capped so
+        # sign glyphs stay large enough to render legibly
+        # (v57 ski slot1 sign text garbled at 62% scale)
+        t = 0.45
     elif env == "indoor" and i % 5 == 0:
         t = 0.55
     else:
@@ -1822,7 +1827,8 @@ def _quad_for(i, scene_scale="normal", env=None):
         for (x, y), (ix, iy) in zip(q, _IDENTITY_QUAD))
 
 
-def _warp_base(img, i, scene_scale="normal", env=None):
+def _warp_base(img, i, scene_scale="normal", env=None,
+               text_dense=False):
     """Deterministic viewpoint pre-transform of the generation
     input for slot i (.52). Same canvas size; whole base kept
     inside the quad (no text cropped); extension zones are
@@ -1830,7 +1836,8 @@ def _warp_base(img, i, scene_scale="normal", env=None):
     .55: quad amplitude follows scene_scale/env (_quad_for)."""
     w, h = img.size
     quad = [(x * w, y * h)
-            for x, y in _quad_for(i, scene_scale, env)]
+            for x, y in _quad_for(i, scene_scale, env,
+                              text_dense)]
     src = [(0, 0), (w, 0), (w, h), (0, h)]
     coeffs = _perspective_coeffs(quad, src)
     warped = img.convert("RGB").transform(
@@ -1885,8 +1892,7 @@ _MERGED_COMMON = (
     "below says (not the reference viewpoint) and the WEATHER "
     "changes as the WEATHER LOCK below says, relighting the "
     "WHOLE frame together -- sky/ambient, facades, ground "
-    "wet/dry, vegetation, reflections, shadows and people's "
-    "light all match the new weather, no pasted sky, no "
+    "wet/dry, vegetation, reflections and shadows all match the new weather, no pasted sky, no "
     "leftover tint of the reference weather. Existing fixed "
     "objects visible in the new frame keep their identity "
     "(they may be cropped or out of frame from the new "
@@ -1894,11 +1900,7 @@ _MERGED_COMMON = (
     "Foreground surface type matches the reference: water "
     "stays water to the same edge (never invent beach, "
     "shore, sandbar, bench or posts that are not in the "
-    "reference), pavement stays pavement. High viewpoint "
-    "over a floor/plaza: people on that floor far below "
-    "are SMALL (under 12% of frame height), feet on the "
-    "floor plane, never a giant figure floating in "
-    "mid-air foreground. "
+    "reference), pavement stays pavement. "
     "EXCEPTION -- movable things are NOT fixed identity: "
     "vehicles (cars, e-bikes, bicycles, buses, boats/ships "
     "in the foreground), animals and "
@@ -1908,19 +1910,21 @@ _MERGED_COMMON = (
     "vehicles removed or replaced by different everyday "
     "vehicles in different positions/colours, plates "
     "unreadable). "
-    "Candid smartphone snapshot taken on the spot: people "
-    "truly present, never pasted on, natural contact shadow, "
-    "correct perspective scale, clothing detail visible, "
+    "EMPTY SCENE (.57 owner: NO people generated): remove "
+    "ALL people including every original person in the "
+    "reference, add NO new people -- zero humans anywhere, "
+    "foreground to far background, no distant pedestrians, "
+    "tourists, riders, silhouettes or faces in windows; "
+    "fill where people stood with the scene itself "
+    "(ground, pavement, snow, water, furniture as fits), "
+    "no ghost outlines or leftover shadows of removed "
+    "people. Candid smartphone snapshot of the empty place: "
     "slight phone grain, natural snapshot tones, not a "
-    "cinematic poster. People default to East Asian "
-    "appearance with everyday Chinese casual clothing, face "
-    "turned away/bowed/side profile/softly blurred, nobody "
-    "looks at the camera, no clear front face. Added people/"
-    "items must look like they were really there when the "
-    "photo was taken: matte, slightly worn/used, same light, "
-    "colour temperature, depth of field and grain as the "
-    "scene, edges never glowing or haloed, no plastic/neon/"
-    "brand-new-product look, natural skin and fabric texture. "
+    "cinematic poster. Added items must look like they were "
+    "really there when the photo was taken: matte, slightly "
+    "worn/used, same light, colour temperature, depth of "
+    "field and grain as the scene, edges never glowing or "
+    "haloed, no plastic/neon/brand-new-product look. "
 ) + _v3.HARD_RULES + " "
 _MERGED_COMMON_INDOOR = (
     "MERGED MODE, INDOOR: this is the SAME room as the "
@@ -1932,19 +1936,17 @@ _MERGED_COMMON_INDOOR = (
     "doors or scenery. NEVER add sky, weather, rain, sunset "
     "or outdoor scenery; only the interior light changes as "
     "the WEATHER LOCK below says, relighting the WHOLE room "
-    "consistently (walls, floor, furniture, reflections, "
-    "people's light). The CAMERA MOVES within the same room "
+    "consistently (walls, floor, furniture, reflections). The CAMERA MOVES within the same room "
     "as the CAMERA LOCK below says. Candid smartphone "
-    "snapshot: people truly present, never pasted on, "
-    "natural contact shadow on floor/chair, correct "
-    "perspective scale, slight phone grain, natural tones. "
-    "People East Asian appearance, everyday Chinese casual "
-    "clothing, face turned away/bowed/side profile/blurred, "
-    "no clear front face. Added people/items must look like "
-    "they were really there: matte, slightly worn, same "
-    "light/colour temperature/depth of field/grain as the "
-    "room, edges never glowing, no plastic/neon/new-product "
-    "look, natural skin and fabric texture. "
+    "snapshot of the EMPTY room (.57: NO people generated): "
+    "remove ALL people including every original person in "
+    "the reference, add NO new people -- zero humans "
+    "anywhere; fill where people sat/stood with the room "
+    "itself, no ghost outlines. Slight phone grain, natural "
+    "tones. Added items must look like they were really "
+    "there: matte, slightly worn, same light/colour "
+    "temperature/depth of field/grain as the room, edges "
+    "never glowing, no plastic/neon/new-product look. "
 ) + _v3.HARD_RULES + " "
 
 # No-plan fallback five (.38): people/item stagger only --
@@ -1952,46 +1954,38 @@ _MERGED_COMMON_INDOOR = (
 # the five differ in viewpoint AND weather even without a
 # planner; people stay scene-generic, never random personas.
 _MERGED_FALLBACK_SHOTS = [
-    ("merged_1_one_person",
-     "ONE ordinary person who naturally belongs in this "
-     "place (visitor/customer/passer-by as fits), LEFT zone, "
-     "mid/far distance, side profile, doing what people "
-     "normally do here, on an existing dry solid surface; "
-     "if no such surface or people do not fit this scene, "
-     "no people and one scene-fitting matte item instead."),
+    ("merged_1_empty",
+     "NO people in this shot, original people removed "
+     "completely. The place itself from this viewpoint, "
+     "existing structures and main subject exactly as they "
+     "are, differentiated by camera position and weather."),
     ("merged_2_item_only",
-     "NO people in this shot. One large matte everyday item "
-     "that naturally belongs to this scene in the RIGHT "
+     "NO people in this shot, original people removed "
+     "completely. One large matte everyday item that "
+     "naturally belongs to this scene in the RIGHT "
      "foreground on an existing support, or nothing added "
-     "if none fits -- camera and weather change alone "
-     "differentiate the shot."),
-    ("merged_3_small_group",
-     "A small coherent group of 3 people who naturally "
-     "belong here together (friends/family/colleagues as "
-     "fits the place), CENTER-RIGHT midground, shared "
-     "activity, natural spacing, different ages/clothing, "
-     "not clones, not posing; if the space is small/private "
-     "or no existing support fits a group, ONE person "
-     "instead, or no people if people do not fit."),
+     "if none fits."),
+    ("merged_3_empty_far",
+     "NO people in this shot, original people removed "
+     "completely, nobody in the far background either. "
+     "Existing elements only, cleaner frame, clutter "
+     "removed, main subject untouched."),
     ("merged_4_empty",
      "NO people and no added item: the place itself, "
-     "original people/clutter removed, existing structures "
+     "original people removed completely, clutter removed, existing structures "
      "exactly as they are, differentiated by camera "
      "position and weather alone."),
-    ("merged_5_two_people",
-     "TWO ordinary people who naturally belong here, "
-     "CENTER-LEFT midground, walking/standing together in "
-     "side profile with natural spacing and different "
-     "clothing, on an existing dry solid surface; if "
-     "people do not fit, one scene-fitting matte item "
-     "instead."),
+    ("merged_5_item_left",
+     "NO people in this shot, original people removed "
+     "completely. One small scene-fitting matte item on an "
+     "existing surface at the LEFT, or nothing added if "
+     "none fits; camera and weather differentiate the shot."),
 ]
 
 _PLAN_PROMPT = (
     "You are the scene planner for a photo-variation tool. Look at "
     "this base photo and judge it BEFORE any edit, in this order: "
-    "first inventory what EXISTS, then decide where a person could "
-    "physically stand/sit using only existing elements, then write "
+    "first inventory what EXISTS, then write "
     "the five shots. Reply ONLY one JSON object, no markdown, keys: "
     '"env": "indoor"|"outdoor"|"semi" (semi = covered porch / '
     "greenhouse / station canopy), "
@@ -2028,43 +2022,15 @@ _PLAN_PROMPT = (
     "grey rock, bamboo leaves and dark basin water', "
     "'wooden tabletop, ceramic teapot and cups'), used to "
     "continue the frame edges in closeup shots. "
+    '"text_dense": bool (signs/boards with large readable '
+    'text are a main subject -- signpost, shop sign, '
+    'stele, menu board), '
+    '"sign_text": up to 6 EXACT large sign texts visible, '
+    'copied character-for-character (empty list if none), '
     '"elements": up to 10 short Chinese names of EXISTING elements '
     "visible in the photo (ground, bridge, bench, elevator, counter, "
     "water, lotus leaves...), "
-    '"stand_zones": up to 4 EXISTING support zones a person can '
-    "physically use, each {\"id\":\"z1\",\"element\": Chinese name "
-    "copied EXACTLY from elements,\"surface_type\": one of "
-    "floor|sidewalk|path|bridge_deck|dock|boat_deck|"
-    "platform_existing|steps_existing|bench_seat|chair_seat|"
-    "stool_seat|sofa|elevator_cabin|elevator_front|counter_front|"
-    "window_side|flat_rock|grass|sand,\"surface\": English phrase "
-    "naming that existing surface,\"position\": frame zone like "
-    "left-mid/center-far/right-mid,\"actions\": subset of "
-    "[stand,sit,lean,walk],\"capacity\":1-4,\"scale\": person "
-    "height as percent of frame height like 15-25%,\"floor\": "
-    "which storey that surface belongs to (1=ground floor, "
-    "2=second floor/mezzanine, 0=basement),\"anchors\": English "
-    "scale anchors near that zone, e.g. 'door about 1.25x person "
-    "height, railing waist-high, chair seat knee-high'}. "
-    "MULTI-LEVEL scenes (atrium, mall, stairwell, split-level): "
-    "identify each floor plate and its elevation FIRST. A person "
-    "on floor 1 is sized against floor-1 doors/railings/furniture "
-    "ONLY -- never as tall as floor-2 decorations, hanging signs "
-    "or upper railings, head well below the floor-2 slab edge; a "
-    "person on floor 2 stands on the floor-2 plate behind its "
-    "railing, feet at that elevation, not floating between "
-    "floors. Perspective: farther = smaller, nearer = larger, "
-    "consistent with the zone depth. Prefer "
-    "affordances of existing elements over open ground: sit on the "
-    "existing bench/sofa/bar stool, stand inside the existing "
-    "elevator cabin (only if doors open and interior visible) or "
-    "wait in front of the closed elevator, walk on the existing "
-    "bridge/path/sidewalk, stand by the existing window/counter. "
-    "Water, lotus leaves, tabletops, countertops, railings, roofs, "
-    "branches, signs, narrow ledges are NEVER stand_zones. If NO "
-    "existing surface can support a person (e.g. lotus pond filling "
-    "the frame, no bank/bridge/dock visible), stand_zones=[] -- "
-    "that is a correct answer, add NO people. "
+    '"stand_zones": [] always (zero people; kept for schema), '
     '"forbid_zones": up to 4 {\"element\": Chinese from elements,'
     '\"surface\": English phrase,\"reason\": short} surfaces '
     "nobody may stand/sit on (water, lotus leaves, tabletop...), "
@@ -2075,87 +2041,29 @@ _PLAN_PROMPT = (
     "clutter/trash; NEVER main subject, buildings, furniture, "
     "fixtures, signs, landscape or any stand_zone element, "
     '"forbid": up to 5 edits that must NOT happen, Chinese, '
-    '"placements": EXACTLY 5, one per slot: {\"person\":bool,'
-    '\"count\":int,\"zone\": stand_zone id or null,\"action\": '
-    "stand|sit|lean|walk|none,\"who\": English description of "
-    "WHO the people are (person=true REQUIRED: age range, "
-    "clothing, activity -- and they must be people who "
-    "naturally belong to THIS scene's function: scenic-spot "
-    "visitors, mall shoppers, cafe guests, street passers-by, "
-    "diners, colleagues...; NEVER a profession/prop/activity "
-    "unrelated to this place, never random passers-by in a "
-    "private/small space)}. Person slots MUST reference a "
-    "stand_zone and an action that zone allows, count within its "
-    "capacity; different person slots use different (zone,action) "
-    "when possible, at most 2 person slots if only one zone. "
+    '"placements": EXACTLY 5, each {"person":false,"count":0,'
+    '"zone":null,"action":"none","who":""} (zero people), '
     '"slots": EXACTLY 5 English shot sentences, 25-60 words, all '
     "clearly different, tailored to THIS scene. Each sentence "
-    "names ONLY its people/item, add/remove choice, and for "
-    "person slots the existing element + action (e.g. sitting "
-    "on the existing bench). Do NOT write weather, light, "
+    "names ONLY its small-item/add/remove choice. Do NOT write weather, light, "
     "time of day or camera position/angle in slot sentences: "
     "weather and camera are assigned by the system per slot "
-    "and override anything you write. HARD RULES: (1) A person "
-    "may only stand/sit/lean/walk "
-    "on an EXISTING visible element listed in stand_zones, feet/"
-    "body fully supported with contact shadow, correct perspective "
-    "scale, mid/far ground. (2) NEVER invent stairs, a bridge, "
-    "platform, deck, doorway, window, road, path, railing, steps "
-    "or any architectural structure to create a place to stand -- "
-    "beside an elevator with no stairs in the photo, a person "
-    "stands in/on the existing elevator or on the existing floor, "
-    "never on invented stairs. (3) NEVER place a person on water, "
-    "lotus leaves, tabletops, railings, roofs or ledges. "
-    "(4) Stagger only if stand_zones is non-empty: slot1 one "
-    "person using an existing element, slot2 item-only or empty, "
-    "slot3 different people/element, slot4 nothing added, "
-    "slot5 person or item in another zone. GROUP: if the scene "
-    "suits people and some zone capacity>=3, at least one slot "
-    "(slot3 preferred) is a coherent small group of 3-4 people "
-    "with a shared activity (friends/family/colleagues as fits "
-    "this place); small/private spaces never get a forced "
-    "crowd. Stagger counts across person slots (1 / 2 / 3-4 / "
-    "0), never the same count everywhere. If stand_zones=[], "
-    "ALL five slots person=false, each sentence says NO people "
-    "in this shot, differentiate by small items on existing "
-    "surfaces only (weather/camera are system-assigned). "
-    "(5) People fit env and scene function -- indoor people "
-    "are this room's own users (guests/customers/colleagues), "
-    "outdoor people belong to this place; NEVER sky/weather/"
-    "rain/sunset in slot sentences (system assigns weather). "
-    "People East Asian, everyday Chinese clothing, back/side "
-    "profile, no clear front face. Add/remove ONLY what fits; "
-    "never invent structures, signs, windows or furniture; "
-    "sign text and main subject untouched. "
-    "(6) PHYSICAL COMMON SENSE, every slot: person height vs "
-    "anchors (door ~1.25x person, railing/counter waist-to-chest, "
-    "table hip-high, chair seat knee-high; sitting: feet flat on "
-    "floor, eye level below standing, thighs horizontal); head "
-    "never above own storey ceiling/slab; shadow direction and "
-    "softness match the stated light, contact shadow under feet/"
-    "seat; occlusion correct (person behind foreground objects "
-    "is partly hidden, never pasted over them); reflections only "
-    "on water/glass/polished floor, vertically aligned under the "
-    "subject; indoor/outdoor color temperature consistent (warm "
-    "lamps vs cool daylight through windows); clothing matches "
-    "season and setting; people count/density plausible for the "
-    "space (no crowd in a tiny room, no lone giant in a plaza). "
-    "(7) PEOPLE FIT THIS SCENE: who (in placements) and the "
-    "slot sentence describe the SAME people -- age, clothing "
-    "and activity of people who naturally belong to this "
-    "exact place, varied across slots but never random: no "
-    "unrelated professions, props or activities, no crowd "
-    "where the space is small/private. A group slot is ONE "
-    "coherent group with a shared activity, natural spacing, "
-    "different ages/clothing, not clones, not posing. NEVER "
-    "default to a lone back-view person with a backpack, and "
-    "NEVER default to an adult holding a child's hand; those "
-    "two templates are banned unless the scene truly demands "
-    "them. "
-    "(8) ANTI-AI LOOK: candid phone snapshot, slight grain and "
-    "softness, muted colours, real fabric wrinkles, natural "
-    "skin, no plastic gloss, no oversaturation, no HDR/beauty "
-    "filter; slightly blurry is fine, glossy AI is not.")
+    "and override anything you write. HARD RULES: "
+    "(1) NEVER invent stairs, bridge, platform, doorway, "
+    "window, road, path, railing or any architectural "
+    "structure. (2) Differentiate slots by small items on "
+    "existing surfaces / clutter removal only. "
+    "(3) sign text and main subject untouched. "
+    "(8) ZERO PEOPLE (.57 owner, overrides every people rule "
+    "above): placements ALL person=false, count=0, "
+    "action=none, who=empty; every slot sentence says NO "
+    "people in this shot and original people removed; "
+    "differentiate slots by camera/weather/small existing-"
+    "surface items only; never describe any person. "
+    "(9) ANTI-AI LOOK: candid phone snapshot, slight grain "
+    "and softness, muted colours, no plastic gloss, no "
+    "oversaturation, no HDR/beauty filter; slightly blurry "
+    "is fine, glossy AI is not.")
 
 # Outdoor-weather words that must never reach an indoor slot
 # sentence (planner slip guard; the indoor common block also
@@ -2592,7 +2500,7 @@ def _validate_plan(raw):
             s = _scrub_indoor(s)
         s = _scrub_remove(s)
         p = p_raw if isinstance(p_raw, dict) else {}
-        person = p.get("person") is True
+        person = False  # .57 owner: zero people, plan people planning ignored
         zone = zones.get(str(p.get("zone") or ""))
         action = str(p.get("action") or "none").lower()
         try:
@@ -2746,6 +2654,11 @@ def _validate_plan(raw):
         "base_weather_unknown": base_weather_unknown,
         "base_light": base_light,
         "scene_scale": scene_scale,
+        "text_dense": raw.get("text_dense")
+        if isinstance(raw.get("text_dense"), bool)
+        else bool(_plan_clean_list(raw.get("sign_text"), 6)),
+        "sign_text": _plan_clean_list(
+            raw.get("sign_text"), 6),
         "subject_material": subject_material,
         "weathers": _assign_weathers(env, base_weather,
                                      base_light),
@@ -2939,11 +2852,13 @@ REVIEW_FN = None  # injectable: fn(base, out, ctx)->verdict|None
 _REVIEW_SEM = threading.BoundedSemaphore(3)
 _REVIEW_CHECKS = ("support", "water", "scale", "indoor_sky",
                   "new_structure", "floor", "ai_look",
-                  "weather", "people_fit", "traffic")
+                  "weather", "people_fit", "traffic",
+                  "sign_text")
 # .38 new checks: a verdict missing them (old mock / older
 # model habit) degrades those two to uncertain, never voids
 # the whole review; the original seven stay required.
-_REVIEW_NEW_CHECKS = ("weather", "people_fit", "traffic")
+_REVIEW_NEW_CHECKS = ("weather", "people_fit", "traffic",
+                      "sign_text")
 _REVIEW_FIX = {
     "visual_support": "REDRAW FIX: place the subject only on an "
     "existing solid surface from the reference (existing floor, "
@@ -2998,6 +2913,16 @@ _REVIEW_FIX = {
     "further from the reference, and put the subject in a "
     "different position zone -- thumbnail-clearly different "
     "from the reference, never a copy of it.",
+    "visual_sign_text": "REDRAW FIX: sign text garbled/"
+    "illegible -- every large sign character from the "
+    "reference must render character-for-character "
+    "legible, correct strokes, never pseudo-characters; "
+    "keep the sign large in frame.",
+    "frame_border": "REDRAW FIX: remove the picture "
+    "frame / inset rectangle / dark border -- the photo "
+    "fills the whole frame edge to edge, scene content "
+    "continues to every edge, no border, no blurred "
+    "margin, no pillarbox/letterbox bars.",
     "visual_traffic": "REDRAW FIX: the same vehicle(s) as "
     "the reference stayed in the same place/colour -- remove "
     "all original vehicles and follow the TRAFFIC LOCK: "
@@ -3124,6 +3049,11 @@ _REVIEW_PROMPT = (
     "-- vehicles are movable and must change/disappear "
     "between shots. Different vehicles/positions/colours, "
     "empty road, or no vehicles in image 1: pass/na. "
+    "11. sign_text: FAIL if large sign/board text from "
+    "image 1 (hint sign_text lists it when known) is "
+    "garbled, pseudo-characters, wrong strokes, or "
+    "illegible in image 2; small print may soften. No "
+    "large sign text in image 1: na. "
     "No person/item added: support/water/scale/floor/"
     "people_fit = na; still check 4, 5, 8 and 10. Only clear "
     "violations are fail; if unsure "
@@ -3134,7 +3064,8 @@ _REVIEW_PROMPT = (
     '"water":{{...}},"scale":{{...}},"indoor_sky":{{...}},'
     '"new_structure":{{...}},"floor":{{...}},'
     '"ai_look":{{...}},"weather":{{...}},'
-    '"people_fit":{{...}},"traffic":{{...}}}}}}'
+    '"people_fit":{{...}},"traffic":{{...}},'
+    '"sign_text":{{...}}}}}}'
 )
 
 
@@ -3791,15 +3722,10 @@ class FusionJob:
         return _FALLBACK_WEATHERS[i]
 
     def _intended_people(self, i):
-        """Intended people count for slot i (.55 count
-        lock/gate): plan placement, else fallback stagger
-        1/0/3/0/2."""
-        plan = getattr(self, "_plan", None) or {}
-        _pl = plan.get("placements") or []
-        if i < len(_pl) and isinstance(_pl[i], dict):
-            return int(_pl[i].get("count") or 0) \
-                if _pl[i].get("person") else 0
-        return (1, 0, 3, 0, 2)[i]
+        """.57 owner: NO people generated, every slot
+        intended=0 EMPTY SCENE (plan placements and the old
+        fallback stagger no longer add people)."""
+        return 0
 
     def _weather_camera_locks(self, i):
         """WEATHER LOCK + CAMERA LOCK for slot i (.38): system-
@@ -4032,8 +3958,8 @@ class FusionJob:
                      f"({'; '.join(plan['remove_ok']) or 'original people/animals/clutter'}); "
                      "never "
                      f"({'; '.join(plan['forbid']) or 'invent structures/signs'}); "
-                     "people may ONLY use these existing support "
-                     f"zones: {_zones or 'NONE -- add no people at all'}; "
+                     "NO people at all in any slot -- remove "
+                     "every original person, add none; "
                      f"forbidden surfaces: {_fz or 'water/tabletops/railings/roofs'}; "
                      "never add architectural structures (stairs/"
                      "bridge/platform/doors/windows/roads/railings/"
@@ -4046,14 +3972,11 @@ class FusionJob:
                     + _anti_ai_for(plan.get("env")) + note)
         return (_MERGED_COMMON
                 + shot
-                + " PHYSICAL PLACEMENT: add a person only if an "
-                  "existing dry solid standing/sitting surface is "
-                  "visible (existing floor, pavement, path, bench, "
-                  "bridge, elevator); otherwise no people, item/"
-                  "light only. Never place a person on water, "
-                  "lotus leaves, tabletops, railings or roofs, and "
-                  "never invent stairs/bridge/platform/doorway/"
-                  "window/road/railing/steps to stand on."
+                + " EMPTY SCENE: remove ALL people including "
+                  "original people in the reference, add NO new "
+                  "people, zero humans anywhere; never invent "
+                  "stairs/bridge/platform/doorway/window/road/"
+                  "railing/steps."
                 + locks + _ANTI_AI + note)
 
     def _plan_worker(self):
@@ -4091,6 +4014,8 @@ class FusionJob:
                         "base_weather": plan.get("base_weather"),
                         "base_light": plan.get("base_light"),
                         "scene_scale": plan.get("scene_scale"),
+                        "text_dense": plan.get("text_dense"),
+                        "sign_text": plan.get("sign_text") or [],
                         "subject_material": plan.get(
                             "subject_material"),
                         "base_weather_unknown": plan.get(
@@ -4173,7 +4098,9 @@ class FusionJob:
                          f"scene_scale="
                          f"{plan.get('scene_scale') if plan else 'unknown'} "
                          f"intended_people="
-                         f"{self._intended_people(i)}]")
+                         f"{self._intended_people(i)} "
+                         f"sign_text="
+                         f"{plan.get('sign_text') if plan else []}]")
                 prompt = _REVIEW_PROMPT.format(
                     mode=self.mode, env=ctx["env"], hint=hint)
                 deadline = time.monotonic() + left
@@ -4556,7 +4483,9 @@ class FusionJob:
                          _base_snap, i,
                          scene_scale=_plan_now.get(
                              "scene_scale", "normal"),
-                         env=_plan_now.get("env")))
+                         env=_plan_now.get("env"),
+                         text_dense=bool(_plan_now.get(
+                             "text_dense"))))
         # Primary = PHOTO_FIVE_PROVIDER choice; then the remaining
         # free engines in preference order (Agnes, Cloudflare,
         # ModelScope last). Explicit mock stays offline: no fallback
@@ -4784,6 +4713,8 @@ class FusionJob:
                                ("bright_green_lockback",
                                 "original_person_residual",
                                 "too_similar_to_base",
+                                "frame_border",
+                                "dark_edge_wedge",
                                 "people_count:"))]
                 _visual_hard = []
                 if _doomed and _auto < 1:

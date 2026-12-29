@@ -127,23 +127,22 @@ LOCK = (
 HARD_RULES = (
     "HARD RULES: "
     # seq1491: original people cleared first, new people mid/far only
-    "(0) FIRST remove every original person AND animal completely "
-    "(no residual body/clothes/shadow); animal shots replace with a "
-    "clearly different species/colour/pose/place, never same animal. "
-    "People per slot pool, mid/far distance 15-35% height, "
-    "feet on dry solid ground, never on/in water. "
+    "(0) ZERO PEOPLE (.57 owner): remove ALL people including "
+    "every original person completely (no residual body/"
+    "clothes/shadow/ghost outline), add NO new people in any "
+    "slot -- zero humans anywhere. Animals: remove originals; "
+    "never same animal in same place. "
     # support physics (thermos straddling pipe/rim, floating props)
-    "(1) Support: added person/item FULL base/feet flat on a wide "
+    "(1) Support: added item FULL base flat on a wide "
     "flat support surface, leaning on "
-    "a solid wall/fixture, hanging from existing hook/fixture, "
-    "or held whole-hand in a people shot; never straddling thin pipe/spout/tap/railing/curved rim/ledge/step/sign/plant; no floating;contact "
+    "a solid wall/fixture, or hanging from existing hook/"
+    "fixture; never straddling thin pipe/spout/tap/railing/"
+    "curved rim/ledge/step/sign/plant; no floating; contact "
     "shadow, correct occlusion order. No natural empty support: "
     "add nothing, never invent foreground ground to make room. "
     # hand/object glue
-    "(2) Hands: no lone partial hand or hand under spout/tap, "
-    "none fused or glued to object/phone/hand; visible "
-    "hands/heads whole, five fingers, clear grip gap or hidden; "
-    "no extra/merged limbs. "
+    "(2) No body parts: no hands, heads, limbs or partial "
+    "figures anywhere -- the scene is empty of people. "
     # plastic saturated props
     "(3) Props: matte, desaturated, slightly worn items; "
     "never fluorescent/neon/glossy-plastic/pure-colour; "
@@ -157,16 +156,14 @@ HARD_RULES = (
     "no fake indoor sky, "
     "halo edges or leftover tint. "
     # semantic fit
-    "(5) Semantic fit: only people/items naturally belonging "
+    "(5) Semantic fit: only items naturally belonging "
     "to THIS scene; if none fits, add none, vary light only; "
     "never force generic prop/duplicate or invent signs, "
     "logos or structures. "
     # text / geometry / original people
     "(6) Large sign characters legible and unaltered, straight "
     "lines straight, nothing warped, no oil-paint smear, "
-    "no black crush; never "
-    "preserve the original person's face or identity; no clear "
-    "front face, nobody looks at the camera, no posing. "
+    "no black crush; no people, faces or figures anywhere. "
     # thumbnail separation
     "(7) Distinguishable from other four at thumbnail size "
     "by light step AND mutually exclusive position zone "

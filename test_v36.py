@@ -30,10 +30,12 @@ check("pool no parent-child template",
 all_shots = " ".join(s for _, s in fusion_v3.SHOTS + shots_v4.SHOTS)
 check("no parent-child shot", "Parent-child" not in all_shots)
 check("no backpack shot", "with backpack" not in all_shots)
+# .58: people paragraphs cleaned from plan prompt
 check("planner bans templates",
-      "NEVER default to a lone back-view" in app._PLAN_PROMPT)
+      "NEVER default to a lone back-view" not in app._PLAN_PROMPT)
 check("planner diversity",
-      "PEOPLE FIT THIS SCENE" in app._PLAN_PROMPT)
+      "PEOPLE FIT THIS SCENE" not in app._PLAN_PROMPT
+      and "ZERO PEOPLE" in app._PLAN_PROMPT)
 check("anti-ai block", "NOT AI ART" in app._ANTI_AI
       and "plastic" in app._ANTI_AI)
 
@@ -77,12 +79,13 @@ raw = {
 plan = app._validate_plan(raw)
 check("plan ok", plan is not None)
 if plan:
-    pers = [s.split("): ", 1)[1].split(". East Asian")[0]
-            for s in plan["slots"]
-            if "People in this slot" in s]
-    check("who injected 3", len(pers) == 3)
-    check("who scene-fit passers-by",
-          all("passers-by" in x for x in pers))
+    # .57: no people generated -- who injection retired
+    check("who injected 0 (.57 zero people)",
+          not any("People in this slot" in s
+                  for s in plan["slots"]))
+    check("all slots EMPTY SCENE (.57)",
+          all("EMPTY SCENE, ZERO" in s
+              for s in plan["slots"]))
 
 # speed tiers in providers source
 src = open(os.path.join(os.path.dirname(__file__), "providers.py")).read()

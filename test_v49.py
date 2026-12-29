@@ -32,7 +32,7 @@ check("deep depth of field" in app._ANTI_AI
       and "creamy bokeh" in app._ANTI_AI
       and "HDR candy" in app._ANTI_AI
       and "sensor noise" in app._ANTI_AI
-      and "skin smoothing" in app._ANTI_AI
+      and "plastic/waxy" in app._ANTI_AI
       and "cinematic" in app._ANTI_AI,
       "phone-ISP wording: deep DOF/exposure/no-HDR/no-smoothing")
 check("24mm" not in app._ANTI_AI and "26mm" not in app._ANTI_AI
@@ -146,7 +146,7 @@ os.environ.pop("PHOTO_FIVE_PHONE_FINISH", None)
 # --- version ---
 ver = open(os.path.join(os.path.dirname(
     os.path.abspath(__file__)), "VERSION")).read().strip()
-check(ver == "2026.12.29.56", f"VERSION bumped: {ver}")
+check(ver == "2026.12.29.58", f"VERSION bumped: {ver}")
 
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

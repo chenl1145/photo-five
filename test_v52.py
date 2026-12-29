@@ -105,7 +105,7 @@ check(any(f < 20 for f in focals) and any(f > 60 for f in focals),
 
 ver = open(os.path.join(os.path.dirname(
     os.path.abspath(__file__)), "VERSION")).read().strip()
-check(ver == "2026.12.29.56", f"VERSION bumped: {ver}")
+check(ver == "2026.12.29.58", f"VERSION bumped: {ver}")
 
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

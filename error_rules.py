@@ -456,6 +456,58 @@ def gate_slot(img, base=None, mode="locked", metrics_out=None,
             and not _wedge_hits:
         fails.append("dark_edge_wedge:wide:" +
                      ",".join(_pairs + _wide))
+    # .58 frame border / picture-in-picture (Pickle seq1993):
+    # v57 lake slot1 inset rectangle with blurred dark border,
+    # ski slot3 rounded black frame on all sides, lake slot4
+    # uniform pillar, lake slot5 dark top bar. The dark-run
+    # test above misses these (border not near-black enough /
+    # blurred). Judge outer bands by mean + texture (laplacian)
+    # vs centre. Calibrated on 56-frame corpus + v57 ten slots:
+    # targets fire, corpus zero false positives (test_v58).
+    _lap = np.abs(-4 * gray + np.roll(gray, 1, 0)
+                  + np.roll(gray, -1, 0) + np.roll(gray, 1, 1)
+                  + np.roll(gray, -1, 1))
+    def _band(g, l):
+        return float(g.mean()), float(l.mean())
+    _bw15, _bh12 = max(2, int(w * 0.15)), max(2, int(h * 0.12))
+    _L = _band(gray[:, :_bw15], _lap[:, :_bw15])
+    _R = _band(gray[:, -_bw15:], _lap[:, -_bw15:])
+    _T = _band(gray[:_bh12, :], _lap[:_bh12, :])
+    _B = _band(gray[-_bh12:, :], _lap[-_bh12:, :])
+    _C = _band(gray[int(h * .35):int(h * .65),
+                    int(w * .35):int(w * .65)],
+               _lap[int(h * .35):int(h * .65),
+                    int(w * .35):int(w * .65)])
+    _ch, _cw = max(2, int(h * 0.08)), max(2, int(w * 0.08))
+    _corners = [float(gray[:_ch, :_cw].mean()),
+                float(gray[:_ch, -_cw:].mean()),
+                float(gray[-_ch:, :_cw].mean()),
+                float(gray[-_ch:, -_cw:].mean())]
+    _frame_hits = []
+    if max(_corners) < 48 and _C[0] > max(_corners) + 25:
+        _frame_hits.append("corners_dark")
+    if (abs(_L[0] - _R[0]) < 10 and _L[0] < 60 and _R[0] < 60
+            and _L[1] < 8 and _R[1] < 8
+            and _C[1] > max(12.0, 2 * max(_L[1], _R[1]))):
+        _frame_hits.append("sym_blur_sides")
+    if _T[0] < 55 and _B[0] < 55 and _T[1] < 9 and _B[1] < 9:
+        _frame_hits.append("top_bottom_dark")
+    # top bar needs a straight full-width bottom edge too --
+    # dark night/mountain sky bands alone false-fire (corpus
+    # top_bar FPs: row-edge frac <=0.28; lake slot5 0.44)
+    _rd = np.diff(gray, axis=0)
+    _rprof = np.abs(_rd).mean(axis=1)
+    _rfrac = (np.abs(_rd) > 15).mean(axis=1)
+    _lo, _hi = int(h * 0.04), max(int(h * 0.22), int(h * 0.04) + 1)
+    _ei = _lo + int(np.argmax(_rprof[_lo:_hi]))
+    if (_T[0] < 48 and _T[1] < 7.5
+            and _corners[0] < 55 and _corners[1] < 55
+            and _rprof[_ei] >= 14 and _rfrac[_ei] >= 0.38):
+        _frame_hits.append("top_bar")
+    if min(_L[1], _R[1]) < 2.2 and _C[1] > 8:
+        _frame_hits.append("uniform_pillar")
+    if _frame_hits:
+        fails.append("frame_border:" + ",".join(_frame_hits))
     # texture smear vs base (same-size comparison, conservative)
     if base is not None:
         b = _arr(base.resize((w, h), Image.LANCZOS))
